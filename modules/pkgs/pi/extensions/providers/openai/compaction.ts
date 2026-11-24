@@ -255,7 +255,7 @@ export function encryptedContextUsage(messages: AgentMessage[], model: Model<Api
 // virtual-model routing. Neither should run Pi's plaintext compactor when the
 // provider owns compaction. Context accounting remains separate from cumulative
 // session usage. The shim is session-scoped and reversible across reload/workers.
-const ADAPTER = Symbol.for("pi2.openai-compaction-session-adapter-v2");
+const ADAPTER = Symbol.for("pi.openai-compaction-session-adapter-v2");
 type CompactionCheck = (this: AgentSession, ...args: unknown[]) => Promise<boolean>;
 type CompactionThreshold = (this: AgentSession, model: Model<Api>, ...args: unknown[]) => boolean;
 interface SessionAdapter {

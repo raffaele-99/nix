@@ -100,7 +100,7 @@ export async function createSideSession(
 		noContextFiles: true,
 		systemPrompt: `${ctx.getSystemPrompt()}\n\n${SIDE_INSTRUCTIONS}`,
 		// Reload other extensions (including permission hooks) in the child, but
-		// not pi2's main-thread UI, subagents or another /btw implementation.
+		// not pi's main-thread UI, subagents or another /btw implementation.
 		extensionsOverride: (loaded) => ({ ...loaded, extensions: loaded.extensions.filter((extension) =>
 			resolve(extension.resolvedPath) !== ownExtension && !extension.commands.has("btw") && !extension.commands.has("agents")) }),
 	});
@@ -114,10 +114,10 @@ export async function createSideSession(
 	}
 	const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
 	// The child owns its loop and tools, while the parent registry owns auth and
-	// pi2's transport settings. The sentinel only satisfies SDK auth preflight;
+	// pi's transport settings. The sentinel only satisfies SDK auth preflight;
 	// it is stripped before forwarding and is never sent to a provider.
 	const forwardProvider = () => runtime.registerProvider(parentModel.provider, {
-		api: parentModel.api, apiKey: "pi2-parent-runtime", models: [{ ...parentModel }],
+		api: parentModel.api, apiKey: "pi-parent-runtime", models: [{ ...parentModel }],
 		streamSimple: (model, context, streamOptions) => {
 			const { apiKey: _key, ...rest } = streamOptions ?? {};
 			// A seeded SDK session can append its first system/tool declaration

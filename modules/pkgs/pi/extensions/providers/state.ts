@@ -72,8 +72,8 @@ export interface ProviderConnector {
 	readUsage?(ctx: ExtensionContext): Promise<ProviderUsage>;
 	snapshotPath?(): string;
 	status?(model: Model<Api>): string[];
-	autoCompactionLabel?(model: Model<Api>): string | undefined;
-	hideCost?(model: Model<Api>): boolean;
+	/** Footer label when the provider owns compaction; Pi's compaction shows as "default". */
+	compactionLabel?(model: Model<Api>): string | undefined;
 	resolveServiceTier?: ServiceTierResolver;
 	/** Root-only commands, preferences and transport registration. */
 	register?(pi: ExtensionAPI, resolveOverride?: StreamOverrideResolver): void;

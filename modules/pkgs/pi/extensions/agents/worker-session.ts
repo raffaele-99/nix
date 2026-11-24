@@ -38,7 +38,7 @@ export interface WorkerSessionRequest {
 	onCheckpoint: () => void;
 }
 
-// The pi2 root extension owns the main-thread commands and UI. Workers exclude it
+// The pi root extension owns the main-thread commands and UI. Workers exclude it
 // and receive its tools through extensionFactories instead, so its tools must not
 // be offered to a worker unless a host supplies them.
 export function rootExtensionPath(): string {
@@ -90,7 +90,7 @@ export async function createWorkerSession(request: WorkerSessionRequest, options
 	}
 	const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
 	const forward = () => runtime.registerProvider(model.provider, {
-		api: model.api, apiKey: "pi2-parent-runtime", models: [{ ...model }],
+		api: model.api, apiKey: "pi-parent-runtime", models: [{ ...model }],
 		streamSimple: (_selected, context, streamOptions) => {
 			request.onCheckpoint();
 			const { apiKey: _key, ...rest } = streamOptions ?? {};

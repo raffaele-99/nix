@@ -7,9 +7,9 @@ import { createDefaultProviders } from "./providers/index.ts";
 import { registerGoal } from "./goal/index.ts";
 import { createFeatures } from "./features.ts";
 
-export default function pi2(pi: ExtensionAPI, openAISettings?: OpenAIState, features: readonly ProviderFeature[] = createFeatures()): void {
+export default function (pi: ExtensionAPI, openAISettings?: OpenAIState, features: readonly ProviderFeature[] = createFeatures()): void {
 	const providers = createDefaultProviders(openAISettings, {
-		usageTools: process.env.PI2_USAGE_TOOL === "1", footer: { statusKeys: ["pi2-goal"] },
+		usageTools: process.env.PI_USAGE_TOOL === "1", footer: { statusKeys: ["pi-goal"] },
 	}, features);
 	providers.register(pi);
 	const goal = registerGoal(pi, { liveWorkerUsage: true });

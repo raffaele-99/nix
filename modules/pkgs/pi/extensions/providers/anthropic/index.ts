@@ -39,7 +39,7 @@ export async function readAnthropicUsage(ctx: ExtensionContext): Promise<Provide
 			authorization: `Bearer ${token}`,
 			"anthropic-beta": "oauth-2025-04-20",
 			accept: "application/json",
-			"user-agent": "pi2-usage-footer/1",
+			"user-agent": "pi-usage-footer/1",
 		},
 		signal: AbortSignal.timeout(15_000),
 	});

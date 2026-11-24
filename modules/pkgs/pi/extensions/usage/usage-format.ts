@@ -61,6 +61,10 @@ export function formatUsage(label: string, usage: ProviderUsage, now = Date.now(
 	}
 	if (usage.primary) parts.push(`reset ${resetCountdown(usage.primary.resetAt, now)}`);
 	if (usage.credits?.unlimited) parts.push("unlimited credits");
-	else if (usage.credits?.balance !== undefined) parts.push(`${compactNumber(usage.credits.balance)} credits`);
+	else if (usage.credits?.balance !== undefined) {
+		parts.push(/^-?\$/.test(usage.credits.balance)
+			? `${usage.credits.balance} left`
+			: `${compactNumber(usage.credits.balance)} credits`);
+	}
 	return parts.join(" · ");
 }

@@ -1,15 +1,11 @@
-import {
-	FooterComponent,
-	type AgentSession,
-	type ExtensionAPI,
-	type ExtensionContext,
-	type Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { ContextUsage, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { activeProvider, type ConnectedProvider } from "../providers/state.ts";
 import { createUsageMonitor } from "../providers/usage.ts";
 
 const REFRESH_INTERVAL_MS = 5 * 60_000;
+const MODEL_GAP = 2;
+const MIN_USAGE_WIDTH = 8;
 
 function colorAccount(text: string, theme: Theme): string {
 	return text.split(" · ").map((part, index) => {
@@ -23,25 +19,30 @@ function colorAccount(text: string, theme: Theme): string {
 	}).join("");
 }
 
-function placeStatus(stats: string, suffix: string, autoLabel: string, hideCost: boolean, theme: Theme): string {
-	const clean = (hideCost ? stats.replace(/\$\d+(?:\.\d+)?(?:\s+\(sub\))?\s*/g, "") : stats).replace("(auto)", autoLabel);
-	if (!suffix) return clean;
-	const auto = clean.indexOf(autoLabel);
-	const insertion = auto >= 0 ? auto + autoLabel.length : clean.length;
-	return clean.slice(0, insertion) + theme.fg("accent", suffix) + clean.slice(insertion);
+/** Same token format as pi's built-in footer (e.g. 200k, 1.0M). */
+function formatTokens(count: number): string {
+	if (count < 1000) return count.toString();
+	if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
+	if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
+	if (count < 10_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+	return `${Math.round(count / 1_000_000)}M`;
 }
 
-function footerSession(context: () => ExtensionContext): AgentSession {
-	// FooterComponent requires AgentSession; adapt only the fields it reads.
-	return {
-		get state() {
-			return { model: context().model, thinkingLevel: context().thinkingLevel };
-		},
-		get model() { return context().model; },
-		get sessionManager() { return context().sessionManager; },
-		getContextUsage: () => context().getContextUsage(),
-		modelRuntime: { isUsingSubscription: () => false },
-	} as unknown as AgentSession;
+/** Context fill and the compaction in charge, e.g. `20.5%/1.0M (default)`. */
+function contextText(usage: ContextUsage | undefined, contextWindow: number, compaction: string, theme: Theme): string {
+	const percent = usage?.percent ?? 0;
+	const fill = usage?.percent === null ? "?" : `${percent.toFixed(1)}%`;
+	const text = `${fill}/${formatTokens(usage?.contextWindow ?? contextWindow)} (${compaction})`;
+	return theme.fg(percent > 90 ? "error" : percent > 70 ? "warning" : "dim", text);
+}
+
+/** Mirrors the model label on the right of pi's built-in footer. */
+function modelLabel(ctx: ExtensionContext): string {
+	const model = ctx.model;
+	if (!model) return "no-model";
+	if (!model.reasoning) return model.id;
+	const level = ctx.thinkingLevel || "off";
+	return `${model.id} • ${level === "off" ? "thinking off" : level}`;
 }
 
 export interface ProviderFooterOptions {
@@ -60,6 +61,16 @@ export default function providerFooter(
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let disposeFooter: (() => void) | undefined;
 	let stopped = false;
+	// getContextUsage projects the whole session; renders happen every frame. Every
+	// append moves the leaf, so the result only changes with the session, leaf or model.
+	let contextCache: { key: unknown[]; usage: ContextUsage | undefined } | undefined;
+	const contextUsage = (ctx: ExtensionContext): ContextUsage | undefined => {
+		const manager = ctx.sessionManager;
+		const key = [manager, manager.getSessionId(), manager.getLeafId(), ctx.model];
+		if (contextCache?.key.every((value, index) => value === key[index])) return contextCache.usage;
+		contextCache = { key, usage: ctx.getContextUsage() };
+		return contextCache.usage;
+	};
 	const monitors = connected.filter((entry) => entry.connector.readUsage).map((entry) => createUsageMonitor(
 		entry,
 		() => tui?.requestRender(),
@@ -82,55 +93,55 @@ export default function providerFooter(
 		ctx.ui.setFooter((footerTui, theme, footerData) => {
 			disposeFooter?.();
 			tui = footerTui;
-			const builtIn = new FooterComponent(footerSession(() => currentContext ?? ctx), footerData);
 			const unsubscribe = footerData.onBranchChange(() => footerTui.requestRender());
 			const dispose = (): void => {
 				if (disposeFooter !== dispose) return;
 				disposeFooter = undefined;
 				unsubscribe();
-				builtIn.dispose();
 				tui = undefined;
 			};
 			disposeFooter = dispose;
 			return {
 				render(width: number): string[] {
 					if (!currentContext) return [];
+					const separator = theme.fg("dim", " · ");
 					const home = process.env.HOME || process.env.USERPROFILE;
 					const cwd = currentContext.sessionManager.getCwd();
 					let directory = cwd === home ? "~" : home && cwd.startsWith(`${home}/`) ? `~${cwd.slice(home.length)}` : cwd;
 					const branch = footerData.getGitBranch();
 					if (branch) directory += ` (${branch})`;
-					directory = truncateToWidth(directory, Math.max(8, Math.floor(width * 0.3)), "...");
-					const directoryPrefix = theme.fg("dim", `${directory} · `);
+					directory = theme.fg("dim", truncateToWidth(directory, Math.max(8, Math.floor(width * 0.3)), "..."));
 					const model = currentContext.model;
 					const active = activeProvider(connected, model?.provider);
-					const suffix = active && model
-						? (active.status?.(model) ?? active.connector.status?.(model) ?? []).map((status) => ` · ${status}`).join("") : "";
-					const autoLabel = active && model ? active.connector.autoCompactionLabel?.(model) ?? "(auto)" : "(auto)";
-					const insertedWidth = visibleWidth(suffix) + visibleWidth(autoLabel) - visibleWidth("(auto)");
-					const reserved = visibleWidth(directoryPrefix) + insertedWidth;
-					const hasUsage = !!active?.connector.readUsage;
-					const usageText = hasUsage ? [active!.state.usageText, active!.state.usageDeltaText].filter(Boolean).join(" · ") : "";
-					const account = truncateToWidth(usageText, Math.max(0, width - reserved - 24), "...");
-					const prefix = hasUsage
-						? directoryPrefix + colorAccount(account, theme) + theme.fg("dim", " · ")
-						: directoryPrefix;
-					const remaining = width - visibleWidth(prefix) - insertedWidth;
-					const compact = remaining < 20;
-					const statsWidth = compact ? Math.max(1, width - reserved) : remaining;
-					const stats = builtIn.render(statsWidth)[1] ?? "";
-					const hideCost = !!(model && active?.connector.hideCost?.(model));
-					const line = (compact ? directoryPrefix : prefix) + placeStatus(stats, suffix, autoLabel, hideCost, theme);
-					const statuses = footerData.getExtensionStatuses();
+					const statuses = active && model ? active.status?.(model) ?? active.connector.status?.(model) ?? [] : [];
+					const context = model ? separator + contextText(contextUsage(currentContext), model.contextWindow ?? 0,
+						active?.connector.compactionLabel?.(model) ?? "default", theme) : "";
+					const statusText = context
+						+ statuses.map((status) => separator + theme.fg("accent", status)).join("");
+					const modelText = modelLabel(currentContext);
+					const providerModelText = model && footerData.getAvailableProviderCount() > 1 ? `(${model.provider}) ${modelText}` : modelText;
+					const usageText = active?.connector.readUsage
+						? [active.state.usageText, active.state.usageDeltaText].filter(Boolean).join(" · ") : "";
+					const usageWidth = width - visibleWidth(directory) - visibleWidth(separator) - visibleWidth(statusText)
+						- MODEL_GAP - visibleWidth(modelText);
+					const usage = usageText && usageWidth >= MIN_USAGE_WIDTH
+						? separator + colorAccount(truncateToWidth(usageText, usageWidth, "..."), theme) : "";
+					const left = directory + usage + statusText;
+					const leftWidth = visibleWidth(left);
+					const rightWidth = width - leftWidth - MODEL_GAP;
+					const right = visibleWidth(providerModelText) <= rightWidth ? providerModelText
+						: rightWidth > 0 ? truncateToWidth(modelText, rightWidth, "") : "";
+					const line = right ? left + " ".repeat(width - leftWidth - visibleWidth(right)) + theme.fg("dim", right) : left;
+					const extensionStatuses = footerData.getExtensionStatuses();
 					const extra = (options.statusKeys ?? []).flatMap((key) => {
-						const status = statuses.get(key);
+						const status = extensionStatuses.get(key);
 						if (!status) return [];
 						const text = truncateToWidth(status, width, "...");
 						return [theme.fg("dim", " ".repeat(Math.max(0, width - visibleWidth(text))) + text)];
 					});
 					return [truncateToWidth(line, width, "..."), ...extra];
 				},
-				invalidate: () => builtIn.invalidate(),
+				invalidate: () => {},
 				dispose,
 			};
 		});

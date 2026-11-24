@@ -8,7 +8,7 @@ import { Type } from "typebox";
 // Port of Codex 26ad281: ext/goal/{src,templates/goals}, tui/goal_display,
 // and tui/chatwidget/goal_menu. Goal control state never becomes a chat message.
 const ENTRY = "pi2-goal";
-const CONTEXT = "pi2-goal-context";
+const CONTEXT = "pi-goal-context";
 const USAGE = "Usage: /goal [<objective>|clear|edit|pause|resume]";
 const STATUSES = ["active", "paused", "blocked", "usage_limited", "budget_limited", "complete"] as const;
 export type GoalStatus = typeof STATUSES[number];
@@ -201,7 +201,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 		if (!ctx || disposed) return;
 		const goal = state.goal;
 		const elapsed = goal && run?.goalId === goal.id ? Math.max(0, performance.now() - run.since) : 0;
-		ctx.ui.setStatus("pi2-goal", goal ? goalStatusText({ ...goal, timeUsedSeconds: Math.floor((goal.timeUsedMs + elapsed) / 1000) }) : undefined);
+		ctx.ui.setStatus("pi-goal", goal ? goalStatusText({ ...goal, timeUsedSeconds: Math.floor((goal.timeUsedMs + elapsed) / 1000) }) : undefined);
 	};
 	const startClock = () => { if (!clock) { clock = setInterval(render, 1000); clock.unref(); } };
 	const save = () => {

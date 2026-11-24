@@ -20,7 +20,7 @@ export function registerBtw(pi: ExtensionAPI, options: SideSessionOptions = {}):
 
 	const refresh = (ctx: ExtensionContext) => {
 		const toggle = switcher.isActive("side") ? " · Ctrl+/ next" : "";
-		ctx.ui.setStatus("pi2-btw", side ? `Side ${side.session.isStreaming ? "working" : "ready"}${toggle}` : undefined);
+		ctx.ui.setStatus("pi-btw", side ? `Side ${side.session.isStreaming ? "working" : "ready"}${toggle}` : undefined);
 		render();
 	};
 	const setVisible = (value: boolean, ctx: ExtensionContext) => {
@@ -41,7 +41,7 @@ export function registerBtw(pi: ExtensionAPI, options: SideSessionOptions = {}):
 		lifetime.abort();
 		visible = false;
 		switcher.release("side");
-		ctx.ui.setWidget("pi2-btw-view", undefined);
+		ctx.ui.setWidget("pi-btw-view", undefined);
 		unsubscribe();
 		unsubscribe = () => {};
 		const current = side;
@@ -125,7 +125,7 @@ export function registerBtw(pi: ExtensionAPI, options: SideSessionOptions = {}):
 		// Own a non-blocking overlay through a zero-height widget. ui.custom()
 		// would mark the parent as waiting for input for this view's entire life,
 		// hiding subsequent permission-dialog events from the main thread.
-		ctx.ui.setWidget("pi2-btw-view", (tui, theme) => {
+		ctx.ui.setWidget("pi-btw-view", (tui, theme) => {
 			render = () => tui.requestRender();
 			view = new SideView(tui, theme, getKeybindings(), side!.session, {
 				submit: (text) => submit(text, ctx), next: () => { void switcher.cycle(ctx); }, main: () => switcher.main(),

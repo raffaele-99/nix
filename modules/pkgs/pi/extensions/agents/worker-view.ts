@@ -119,7 +119,7 @@ export class WorkerViewer {
 		if (this.thread && this.view) this.viewStates.set(this.thread.record.worker.id, this.view.getState());
 		if (this.ctx) {
 			threadSwitcher(this.pi).release("worker");
-			this.ctx.ui.setWidget("pi2-worker-view", undefined);
+			this.ctx.ui.setWidget("pi-worker-view", undefined);
 		}
 		this.thread?.dispose();
 		this.thread = undefined;
@@ -157,7 +157,7 @@ export class WorkerViewer {
 		switcher.activate("worker", record.worker.id);
 		// Like /btw, a zero-height widget owns a non-blocking overlay. ui.custom
 		// would keep the main session waiting for input and mask permission events.
-		ctx.ui.setWidget("pi2-worker-view", (tui, theme) => {
+		ctx.ui.setWidget("pi-worker-view", (tui, theme) => {
 			const view = this.view = new ThreadView(tui, theme, getKeybindings(), thread, {
 				title: () => `Subagent ${thread.record.worker.name} [${thread.record.worker.id.slice(0, 8)}] · ${thread.model}`,
 				status: () => `${thread.record.worker.status}${thread.record.worker.error ? `: ${thread.record.worker.error}` : ""} · Read-only`,

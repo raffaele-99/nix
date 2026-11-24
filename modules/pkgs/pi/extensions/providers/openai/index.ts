@@ -35,7 +35,7 @@ export async function readOpenAIUsage(): Promise<ProviderUsage> {
 	if (!token) throw new Error("Codex ChatGPT login is required for OpenAI usage");
 	const accountId = auth.tokens?.account_id;
 	const response = await fetch("https://chatgpt.com/backend-api/wham/usage", {
-		headers: { authorization: `Bearer ${token}`, "user-agent": "pi2-usage-footer/1",
+		headers: { authorization: `Bearer ${token}`, "user-agent": "pi-usage-footer/1",
 			...(accountId ? { "chatgpt-account-id": accountId } : {}) },
 		signal: AbortSignal.timeout(15_000),
 	});
@@ -54,8 +54,7 @@ export function createOpenAIConnector(state: OpenAIState = createOpenAIState()):
 		// Keep the existing history file and override; refactoring must not reset it.
 		snapshotPath: () => process.env.PI2_OPENAI_USAGE_HISTORY || join(homedir(), ".pi2", "openai-usage-snapshots.json"),
 		status: (model) => supportsEncryptedCompaction(model) && state.ultrafast ? ["ultrafast"] : [],
-		autoCompactionLabel: (model) => supportsEncryptedCompaction(model) ? "(OpenAI auto)" : undefined,
-		hideCost: () => true,
+		compactionLabel: (model) => supportsEncryptedCompaction(model) ? "openAI auto" : undefined,
 		resolveServiceTier: (model, requested) => resolveOpenAIServiceTier(model, requested ?? (state.ultrafast ? "ultrafast" : "default")),
 		registerSession: registerOpenAICompaction,
 		register(pi: ExtensionAPI, resolveOverride?: StreamOverrideResolver) {

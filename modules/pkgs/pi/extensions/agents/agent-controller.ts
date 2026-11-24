@@ -80,7 +80,7 @@ export class AgentController {
 		if (!force && Date.now() - this.lastRender < 100) return;
 		this.lastRender = Date.now();
 		const workers = this.list().filter(busy);
-		this.ctx?.ui.setWidget("pi2-agents", workers.length ? workers.map((worker) => `${workerSummary([worker])}${worker.progress === "Compacting context…" ? " · Compacting context…" : ""}`) : undefined);
+		this.ctx?.ui.setWidget("pi-agents", workers.length ? workers.map((worker) => `${workerSummary([worker])}${worker.progress === "Compacting context…" ? " · Compacting context…" : ""}`) : undefined);
 	}
 	private resolve(target: string): WorkerHistory {
 		if (!this.ctx) throw new Error("No active session");
@@ -248,7 +248,7 @@ export class AgentController {
 				}
 				record.unreportedUsage ??= emptyUsage(); addUsage(record.unreportedUsage, worker.usage);
 				this.save(record); this.update();
-				if (!this.stopping && !controller.signal.aborted) this.pi.sendMessage({ customType: "pi2-agent-result", content: workerText(worker), display: true,
+				if (!this.stopping && !controller.signal.aborted) this.pi.sendMessage({ customType: "pi-agent-result", content: workerText(worker), display: true,
 					details: { worker: structuredClone(worker) } }, { deliverAs: "steer", triggerTurn: true });
 			}
 		}
@@ -259,7 +259,7 @@ export class AgentController {
 		const text = `[Message from ${from}]\n${message}`;
 		if (target === "parent") {
 			if (from === "parent") throw new Error("The main thread has no parent");
-			if (!this.stopping) this.pi.sendMessage({ customType: "pi2-agent-message", content: text, display: true }, { deliverAs: "steer", triggerTurn: false });
+			if (!this.stopping) this.pi.sendMessage({ customType: "pi-agent-message", content: text, display: true }, { deliverAs: "steer", triggerTurn: false });
 			return;
 		}
 		const record = this.resolve(target);
