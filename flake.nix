@@ -15,10 +15,6 @@
       url = "file+https://caido.download/releases/latest";
       flake = false;
     };
-    pi2 = {
-      url = "git+ssh://git@github.com/raffaele-99/pi2.git";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     sonic-the-hedgehog = {
       url = "git+https://github.com/take-it-ez-babe/sonic-the-hedgehog";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -37,7 +33,6 @@
       nix-darwin,
       home-manager,
       caidoRelease,
-      pi2,
       sonic-the-hedgehog,
       workbench,
       stacksparrow,
@@ -73,7 +68,6 @@
       };
 
       darwinConfigurations.personal-macbook = nix-darwin.lib.darwinSystem {
-        specialArgs.pi2 = pi2.packages.aarch64-darwin.default;
         modules = [
           self.darwinModules.default
           ./hosts/personal-macbook.nix
@@ -82,7 +76,6 @@
 
       darwinConfigurations.mac-mini = nix-darwin.lib.darwinSystem {
         specialArgs = {
-          pi2 = pi2.packages.aarch64-darwin.default;
           sonic-the-hedgehog = sonic-the-hedgehog.packages.aarch64-darwin.default;
         };
         modules = [
@@ -110,13 +103,7 @@
         pi = self.packages.aarch64-darwin.pi;
         bx = self.packages.aarch64-darwin.bx;
       };
-      packages.aarch64-darwin.pi2 = pi2.packages.aarch64-darwin.default;
       packages.aarch64-darwin.diu = diu;
-      apps.aarch64-darwin.pi2 = {
-        type = "app";
-        program = "${self.packages.aarch64-darwin.pi2}/bin/pi2";
-        meta.description = "Run Pi with private early-hangup transports";
-      };
       apps.aarch64-darwin.luca = {
         type = "app";
         program = "${self.packages.aarch64-darwin.luca}/bin/luca";

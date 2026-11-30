@@ -1,15 +1,12 @@
 {
   config,
   pkgs,
-  pi2,
   ...
 }:
 {
   nixpkgs.hostPlatform = "aarch64-darwin";
   shared.username = "luca";
   shared.uid = 501;
-
-  environment.systemPackages = [ pi2 ];
 
   home-manager.users.${config.shared.username} = {
     # ssh-add and other agent clients use this instead of SSH's IdentityAgent.

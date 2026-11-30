@@ -371,26 +371,6 @@
         "type": "github"
       }
     },
-    "pi2": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1794202422,
-        "narHash": "sha256-3dmuZfq7mY3JOYGniC6hRwQwVKxGuom3hfT4/ooclzU=",
-        "ref": "refs/heads/main",
-        "rev": "56d7790a3be926744b5565b854e4ce89c0836c05",
-        "revCount": 7,
-        "type": "git",
-        "url": "ssh://git@github.com/raffaele-99/pi2.git"
-      },
-      "original": {
-        "type": "git",
-        "url": "ssh://git@github.com/raffaele-99/pi2.git"
-      }
-    },
     "pwnproxy": {
       "inputs": {
         "nixpkgs": [
@@ -419,7 +399,6 @@
         "home-manager": "home-manager",
         "nix-darwin": "nix-darwin",
         "nixpkgs": "nixpkgs",
-        "pi2": "pi2",
         "sonic-the-hedgehog": "sonic-the-hedgehog",
         "stacksparrow": "stacksparrow",
         "workbench": "workbench"
