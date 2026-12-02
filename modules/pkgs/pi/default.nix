@@ -45,7 +45,9 @@ let
     ];
   };
 
-  extensionEntries = lib.attrNames (
+  extensionEntries = lib.mapAttrsToList (
+    name: type: if type == "directory" then "${name}/index.ts" else name
+  ) (
     lib.filterAttrs (
       name: type:
       let
@@ -257,7 +259,6 @@ let
       docker_socket=false
       ssh_agent=false
       op_socket=false
-      no_cwd=false
       no_extensions=false
       passthrough=false
       caido_url=""
@@ -340,10 +341,6 @@ let
             ;;
           --op-socket)
             op_socket=true
-            shift
-            ;;
-          --no-cwd)
-            no_cwd=true
             shift
             ;;
           --no-extensions | -ne)
@@ -482,7 +479,6 @@ let
         export CURL_CA_BUNDLE="$caido_bundle"
         export GIT_SSL_CAINFO="$caido_bundle"
         export REQUESTS_CA_BUNDLE="$caido_bundle"
-        pi_args=(-e ${./extensions/optional/caido-openrouter.ts} "''${pi_args[@]}")
       }
 
       if $info || ! $sandbox; then
@@ -493,9 +489,6 @@ let
         fi
         if [[ -n "$caido_url" ]]; then
           route_pi_through_caido
-        fi
-        if $no_cwd; then
-          pi_args=(-e ${./extensions/optional/no-cwd.ts} "''${pi_args[@]}")
         fi
         exec ${pi-coding-agent}/bin/pi "''${pi_args[@]}"
       fi
@@ -589,10 +582,6 @@ let
       }
       add_sandbox_guidelines
       add_agent_config "$session_dir/packaged"
-
-      if $no_cwd; then
-        pi_args=(-e ${./extensions/optional/no-cwd.ts} "''${pi_args[@]}")
-      fi
 
       docker_args=(
         run --detach --init --name "$container"

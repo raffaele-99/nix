@@ -59,8 +59,6 @@ There is fully slopped Caido support that auto-installs the Caido CA into the co
 pi --caido-url http://127.0.0.1:8080
 ```
 
-Passing this flag will enable `extensions/optional/caido-openrouter.ts`.
-
 ## Files
 
 - `sandbox/image.nix`: container image + entrypoint (socat relays, caido CA bundle, `op` bridge client)

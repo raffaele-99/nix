@@ -77,9 +77,3 @@ There are a few extensions that just make Pi a little easier to parse visually.
 - `bash-collapse.ts`: collapses `bash` calls to a single `$ command` line and exit status until expanded.
 - `compact-tools.ts`: collapses `write`, `edit`, `grep`, `find`, and `ls` calls into one-line summaries until expanded.
 - `gradient-tools.ts`: groups consecutive tool calls together in the transcript.
-
-## Optional
-
-Off by default, only loaded when you pass the flag:
-
-- `no-cwd.ts` (`--no-cwd`): strips your working directory from the system prompt.

@@ -17,9 +17,8 @@ macos pi wrapper to handle sandboxing and stuff
 - `--op-socket`: restricted 1password cli bridge
 - `--caido-url URL`: proxy pi via caido + trust its ca
 - `--expose URL`: make a host loopback service reachable at the same url, repeatable
-- `--no-cwd`: strip cwd from system prompt
 
-all flags except `--caido-url` and `--no-cwd` need the sandbox. everything else passes through to pi.
+all flags except `--caido-url` need the sandbox. everything else passes through to pi.
 
 ## docs
 
