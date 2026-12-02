@@ -415,7 +415,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 		annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		execute: async (_id, args, _signal, _update, context) => {
 			requireSaved(context);
-			if (!modelModifyAllowed()) throw new Error("Modifying the goal status is disabled by the user (/goal toggle_modify). Continue working toward the objective.");
+			if (!modelModifyAllowed()) throw new Error("The current goal's status cannot be modified. Continue working toward the objective.");
 			if (!["complete", "blocked", "paused"].includes(args.status)) throw new Error("update_goal can only mark the existing goal complete, blocked, or paused at the user's explicit request");
 			setStatus(args.status); return result(args.status === "complete");
 		} });

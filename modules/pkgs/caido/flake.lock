@@ -19,7 +19,7 @@
     "release": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-ENumVNcyExeUqo2RmqBLTbJvtdEvYHoC1iAZBbZtQAY=",
+        "narHash": "sha256-/lDKRQRBRflrgQ3lZvww9R4z4EHqstsUlMUCbttj8AE=",
         "type": "file",
         "url": "https://caido.download/releases/latest"
       },
