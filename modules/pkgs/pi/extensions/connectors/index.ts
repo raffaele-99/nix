@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ProviderRegistry, type ProviderRegistryOptions } from "./core/registry.ts";
 import type { ProviderFeature } from "./core/connector.ts";
 import { discoverThreads, getThreads } from "./core/threads-bridge.ts";
-import { anthropicConnector } from "./providers/anthropic/index.ts";
+import { anthropicConnector, anthropicConsoleConnector } from "./providers/anthropic/index.ts";
 import { createOpenAIConnector } from "./providers/openai/index.ts";
 import { createOpenAIState, type OpenAIState } from "./providers/openai/state.ts";
 import { fetchOpenRouterModels, isOpenRouterModel, openRouterModel } from "./providers/openrouter/catalog.ts";
@@ -19,7 +19,7 @@ export function createDefaultProviders(
 ): ProviderRegistry {
 	const settings = state ?? createOpenAIState();
 	return new ProviderRegistry(
-		[createOpenAIConnector(settings), anthropicConnector, openRouterConnector, createXaiConnector()],
+		[createOpenAIConnector(settings), anthropicConnector, anthropicConsoleConnector, openRouterConnector, createXaiConnector()],
 		options,
 		features,
 	);

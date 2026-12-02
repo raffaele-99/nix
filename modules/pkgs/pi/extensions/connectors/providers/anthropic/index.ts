@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CachedUsageWindow, ProviderConnector, ProviderUsage } from "../../core/connector.ts";
-import { anthropicConsoleProvider } from "./console.ts";
+
+export { anthropicConsoleConnector } from "./console.ts";
 
 const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const WEEK_SECONDS = 7 * 24 * 3600;
@@ -62,8 +63,5 @@ export const anthropicConnector: ProviderConnector = {
 	label: "Anthropic",
 	providers: ["anthropic"],
 	readUsage: readAnthropicUsage,
-	register(pi: ExtensionAPI) {
-		pi.registerProvider(anthropicConsoleProvider());
-	},
 	registerSession: registerAnthropicSession,
 };

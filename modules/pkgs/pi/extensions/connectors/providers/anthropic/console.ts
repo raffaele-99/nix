@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Api, Model, OAuthAuth, OAuthCredential, Provider, ProviderAuthInteraction, StreamOptions } from "@earendil-works/pi-ai";
+import type { Api, Model, OAuthAuth, OAuthCredential, Provider, ProviderAuthInteraction, StreamOptions, Usage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ProviderConnector } from "../../core/connector.ts";
 import { piAIRequire } from "../../core/pi-module-loader.ts";
 
 const PROVIDER_ID = "anthropic-console";
@@ -400,3 +402,64 @@ export function anthropicConsoleProvider(): Provider<"anthropic-messages"> {
 		streamSimple: (model, context, options) => base.streamSimple(model, context, withOAuthBeta(options)),
 	};
 }
+
+type Session = ExtensionContext["sessionManager"];
+
+interface Tally {
+	sessionId: string;
+	leafId: string | null;
+	scanned: number;
+	provider?: string;
+	total: number;
+}
+const tallies = new WeakMap<Session, Tally>();
+
+function addCost(tally: Tally, usage: Usage | undefined): void {
+	const cost = usage?.cost.total;
+	if (cost !== undefined && Number.isFinite(cost) && cost >= 0) tally.total += cost;
+}
+
+function scanEntry(tally: Tally, entry: SessionEntry): void {
+	if (entry.type === "model_change") tally.provider = entry.provider;
+	else if (entry.type === "message" && entry.message.role === "assistant") {
+		tally.provider = entry.message.provider;
+		if (entry.message.provider === PROVIDER_ID) addCost(tally, entry.message.usage);
+	} else if (entry.type === "usage") {
+		if (entry.provider === PROVIDER_ID) addCost(tally, entry.usage);
+	} else if (entry.type === "compaction" || entry.type === "branch_summary") {
+		if (tally.provider === PROVIDER_ID) addCost(tally, entry.usage);
+	}
+}
+
+function tallyFor(session: Session): Tally {
+	const sessionId = session.getSessionId();
+	const leafId = session.getLeafId();
+	let tally = tallies.get(session);
+	if (tally?.sessionId === sessionId && tally.leafId === leafId) return tally;
+	const entries = session.getEntries();
+	if (!tally || tally.sessionId !== sessionId || entries.length < tally.scanned) {
+		tally = { sessionId, leafId, scanned: 0, total: 0 };
+		tallies.set(session, tally);
+	}
+	for (let i = tally.scanned; i < entries.length; i++) scanEntry(tally, entries[i]);
+	tally.scanned = entries.length;
+	tally.leafId = leafId;
+	return tally;
+}
+
+export function consoleThreadCostStatus(session: Session): string[] {
+	const { total } = tallyFor(session);
+	if (total <= 0) return [];
+	const amount = total < 0.0005 ? "<$0.001" : `$${total.toFixed(total >= 1 ? 2 : 3)}`;
+	return [`${amount} thread`];
+}
+
+export const anthropicConsoleConnector: ProviderConnector = {
+	id: PROVIDER_ID,
+	label: PROVIDER_NAME,
+	providers: [PROVIDER_ID],
+	threadStatus: consoleThreadCostStatus,
+	register(pi: ExtensionAPI) {
+		pi.registerProvider(anthropicConsoleProvider());
+	},
+};
