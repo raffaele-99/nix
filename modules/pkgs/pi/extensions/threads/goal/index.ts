@@ -4,12 +4,14 @@ import { join } from "node:path";
 import type { Usage } from "@earendil-works/pi-ai/compat";
 import { getAgentDir, SessionManager, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { getConnectors } from "../core/connectors-bridge.ts";
 
 // Port of Codex 26ad281: ext/goal/{src,templates/goals}, tui/goal_display,
 // and tui/chatwidget/goal_menu. Goal control state never becomes a chat message.
 const ENTRY = "pi2-goal";
 const CONTEXT = "pi-goal-context";
-const USAGE = "Usage: /goal [<objective>|clear|edit|pause|resume]";
+const GOAL_MODIFY_TOOLS = new Set(["update_goal"]);
+const USAGE = "Usage: /goal [<objective>|clear|edit|pause|resume|toggle_modify]";
 const STATUSES = ["active", "paused", "blocked", "usage_limited", "budget_limited", "complete"] as const;
 export type GoalStatus = typeof STATUSES[number];
 export interface ThreadGoal {
@@ -23,8 +25,8 @@ export interface ThreadGoal {
 	updatedAt: number;
 }
 interface SavedGoal extends ThreadGoal { id: string; timeUsedMs: number; objectiveFile?: string }
-interface SavedState { version: 1; goal: SavedGoal | null; deferred: boolean; emptyTurns: number }
-const initialState = (): SavedState => ({ version: 1, goal: null, deferred: false, emptyTurns: 0 });
+interface SavedState { version: 1; goal: SavedGoal | null; deferred: boolean; emptyTurns: number; allowModelModify?: boolean }
+const initialState = (allowModelModify = true): SavedState => ({ version: 1, goal: null, deferred: false, emptyTurns: 0, allowModelModify });
 const seconds = () => Math.floor(Date.now() / 1000);
 const xml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const resumable = (status: GoalStatus) => ["paused", "blocked", "usage_limited"].includes(status);
@@ -47,29 +49,31 @@ function publicGoal(goal: SavedGoal): ThreadGoal {
 	const { id: _id, timeUsedMs: _ms, objectiveFile: _file, ...value } = goal;
 	return value;
 }
-export function goalStatusText(goal: ThreadGoal): string {
+export function goalStatusText(goal: ThreadGoal, allowModelModify = true): string {
 	const budget = goal.tokenBudget === null ? undefined : `${tokens(goal.tokensUsed)} / ${tokens(goal.tokenBudget)}`;
+	const lock = allowModelModify ? "" : " [locked]";
 	switch (goal.status) {
-		case "active": return `Pursuing goal (${budget ?? goalElapsed(goal.timeUsedSeconds)})`;
-		case "paused": return "Goal paused (/goal resume)";
-		case "blocked": return "Goal stalled (/goal resume)";
-		case "usage_limited": return "Goal hit usage limits (/goal resume)";
-		case "budget_limited": return budget ? `Goal unmet (${budget} tokens)` : "Goal abandoned";
+		case "active": return `Pursuing goal (${budget ?? goalElapsed(goal.timeUsedSeconds)})${lock}`;
+		case "paused": return `Goal paused (/goal resume)${lock}`;
+		case "blocked": return `Goal stalled (/goal resume)${lock}`;
+		case "usage_limited": return `Goal hit usage limits (/goal resume)${lock}`;
+		case "budget_limited": return budget ? `Goal unmet (${budget} tokens)${lock}` : `Goal abandoned${lock}`;
 		case "complete": return `Goal achieved (${goalElapsed(goal.timeUsedSeconds)})`;
 	}
 }
-function goalSummary(goal: ThreadGoal): string {
+function goalSummary(goal: ThreadGoal, allowModelModify = true): string {
 	const labels: Partial<Record<GoalStatus, string>> = { blocked: "stalled", usage_limited: "usage limited", budget_limited: "limited by budget" };
 	const status = labels[goal.status] ?? goal.status;
-	return ["Goal", `Status: ${status}`, `Objective: ${goal.objective}`, `Time used: ${goalElapsed(goal.timeUsedSeconds)}`,
+	return ["Goal", `Status: ${status}`, `Model modify: ${allowModelModify ? "enabled" : "disabled"}`, `Objective: ${goal.objective}`, `Time used: ${goalElapsed(goal.timeUsedSeconds)}`,
 		`Tokens used: ${tokens(goal.tokensUsed)}`, ...(goal.tokenBudget === null ? [] : [`Token budget: ${tokens(goal.tokenBudget)}`]), "",
-		`Commands: /goal edit, ${goal.status === "active" ? "/goal pause, " : resumable(goal.status) ? "/goal resume, " : ""}/goal clear`].join("\n");
+		`Commands: /goal edit, ${goal.status === "active" ? "/goal pause, " : resumable(goal.status) ? "/goal resume, " : ""}/goal toggle_modify, /goal clear`].join("\n");
 }
 function loadState(entries: SessionEntry[]): SavedState {
 	const entry = entries.findLast(entry => entry.type === "custom" && entry.customType === ENTRY);
 	if (!entry || entry.type !== "custom") return initialState();
 	const saved = entry.data as SavedState;
-	if (saved?.version !== 1 || typeof saved.deferred !== "boolean" || !Number.isSafeInteger(saved.emptyTurns)) throw new Error("Invalid saved goal state");
+	if (saved?.version !== 1 || typeof saved.deferred !== "boolean" || !Number.isSafeInteger(saved.emptyTurns) ||
+		(saved.allowModelModify !== undefined && typeof saved.allowModelModify !== "boolean")) throw new Error("Invalid saved goal state");
 	if (saved.goal !== null) {
 		const g = saved.goal;
 		if (!g || typeof g.id !== "string" || typeof g.objective !== "string" || !STATUSES.includes(g.status) ||
@@ -79,7 +83,10 @@ function loadState(entries: SessionEntry[]): SavedState {
 	return structuredClone(saved);
 }
 
-export function goalContinuation(goal: ThreadGoal): string {
+export function goalContinuation(goal: ThreadGoal, allowModelModify = true): string {
+	const modifyNotice = allowModelModify
+		? ""
+		: "\n\nGoal status modification is disabled by the user. Do not call update_goal to mark this goal complete, blocked, or paused; continue working toward the objective until the user intervenes.";
 	return `<codex_internal_context source="goal">
 Continue working toward the active thread goal.
 
@@ -136,7 +143,7 @@ Blocked audit:
 - Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; call update_goal with status "blocked".
 - Never use status "blocked" merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.
 
-Call update_goal only after the completion or blocked audit passes, or when the user explicitly requests pausing this goal. For a requested pause, use status "paused", report the returned status, and stop goal work; never pause on your own initiative. Do not mark a goal complete merely because the budget is nearly exhausted or because you are stopping work.
+Call update_goal only after the completion or blocked audit passes, or when the user explicitly requests pausing this goal. For a requested pause, use status "paused", report the returned status, and stop goal work; never pause on your own initiative. Do not mark a goal complete merely because the budget is nearly exhausted or because you are stopping work.${modifyNotice}
 </codex_internal_context>`;
 }
 function budgetPrompt(goal: ThreadGoal): string {
@@ -193,6 +200,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 	let run: { goalId: string; since: number; automatic: boolean; activity: boolean; usageKnown: boolean; error?: string } | undefined;
 	const accounted = new WeakSet<object>();
 	const current = (context: ExtensionContext) => !disposed && context.sessionManager.getSessionId() === sessionId;
+	const modelModifyAllowed = () => state.allowModelModify !== false;
 	const requireSaved = (context: ExtensionContext) => {
 		if (!current(context)) throw new Error("The goal session changed.");
 		if (!context.sessionManager.getSessionFile()) throw new Error("Goals need a saved session. This session is temporary.");
@@ -201,7 +209,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 		if (!ctx || disposed) return;
 		const goal = state.goal;
 		const elapsed = goal && run?.goalId === goal.id ? Math.max(0, performance.now() - run.since) : 0;
-		ctx.ui.setStatus("pi-goal", goal ? goalStatusText({ ...goal, timeUsedSeconds: Math.floor((goal.timeUsedMs + elapsed) / 1000) }) : undefined);
+		ctx.ui.setStatus("pi-goal", goal ? goalStatusText({ ...goal, timeUsedSeconds: Math.floor((goal.timeUsedMs + elapsed) / 1000) }, modelModifyAllowed()) : undefined);
 	};
 	const startClock = () => { if (!clock) { clock = setInterval(render, 1000); clock.unref(); } };
 	const save = () => {
@@ -253,7 +261,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 	const start = (context: ExtensionContext) => {
 		if (!current(context) || state.goal?.status !== "active" || state.deferred || !context.isIdle() || context.hasPendingMessages()) return;
 		nextAutomatic = true;
-		send(goalContinuation(state.goal), true);
+		send(goalContinuation(state.goal, modelModifyAllowed()), true);
 	};
 	const response = (complete = false) => {
 		accountTime();
@@ -268,7 +276,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 		accountTime();
 		budgetNotice = undefined;
 		const now = seconds();
-		state = { ...initialState(), goal: { id: randomUUID(), threadId: sessionId!, objective, status: "active", tokenBudget,
+		state = { ...initialState(modelModifyAllowed()), goal: { id: randomUUID(), threadId: sessionId!, objective, status: "active", tokenBudget,
 			tokensUsed: 0, timeUsedSeconds: 0, timeUsedMs: 0, createdAt: now, updatedAt: now, ...(objectiveFile ? { objectiveFile } : {}) } };
 		revision++;
 		run = ctx && !ctx.isIdle() ? { goalId: state.goal!.id, since: performance.now(), automatic: false, activity: true, usageKnown: false } : undefined;
@@ -380,7 +388,13 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 		if (state.emptyTurns >= 3) { setStatus("blocked"); return; }
 		if (event.continue || event.context.pendingMessages.length || context.hasPendingMessages()) return;
 		save(); nextAutomatic = true;
-		return { entries: [...event.entries, { type: "custom_message" as const, customType: CONTEXT, content: goalContinuation(state.goal), display: false }], continue: true };
+		return { entries: [...event.entries, { type: "custom_message" as const, customType: CONTEXT, content: goalContinuation(state.goal, modelModifyAllowed()), display: false }], continue: true };
+	});
+	pi.on("before_provider_request", (event, context) => {
+		const connectors = getConnectors(pi);
+		return !modelModifyAllowed() && context.model && connectors
+			? connectors.restrictTools(event.payload, context.model, GOAL_MODIFY_TOOLS)
+			: event.payload;
 	});
 
 	pi.registerTool({ name: "get_goal", label: "Get goal", description: "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
@@ -401,24 +415,38 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 		annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 		execute: async (_id, args, _signal, _update, context) => {
 			requireSaved(context);
+			if (!modelModifyAllowed()) throw new Error("Modifying the goal status is disabled by the user (/goal toggle_modify). Continue working toward the objective.");
 			if (!["complete", "blocked", "paused"].includes(args.status)) throw new Error("update_goal can only mark the existing goal complete, blocked, or paused at the user's explicit request");
 			setStatus(args.status); return result(args.status === "complete");
 		} });
 
-	pi.registerCommand("goal", { description: "Manage the thread goal (/goal [objective|clear|edit|pause|resume])",
-		getArgumentCompletions: prefix => ["clear", "edit", "pause", "resume"].filter(value => value.startsWith(prefix)).map(value => ({ value, label: value })),
+	pi.registerCommand("goal", { description: "Manage the thread goal (/goal [objective|clear|edit|pause|resume|toggle_modify])",
+		getArgumentCompletions: prefix => ["clear", "edit", "pause", "resume", "toggle_modify"].filter(value => value.startsWith(prefix)).map(value => ({ value, label: value })),
 		handler: async (args, context) => {
 			try {
 				requireSaved(context); ctx = context;
 				const arg = args.trim();
-				if (!arg) { accountTime(); context.ui.notify(state.goal ? goalSummary(state.goal) : `${USAGE}\nNo goal is currently set.`, "info"); return; }
+				if (!arg) {
+					accountTime();
+					context.ui.notify(state.goal ? goalSummary(state.goal, modelModifyAllowed()) : `${USAGE}\nNo goal is currently set. Model modify: ${modelModifyAllowed() ? "enabled" : "disabled"}.`, "info");
+					return;
+				}
+				if (arg === "toggle_modify") {
+					const enabled = !modelModifyAllowed();
+					state.allowModelModify = enabled;
+					save();
+					context.ui.notify(enabled
+						? "Model goal status updates enabled."
+						: "Model goal status updates disabled. Only you can pause, complete, or clear the goal (/goal toggle_modify to re-enable).", "info");
+					return;
+				}
 				if (arg === "clear") {
-					const existed = state.goal !== null; accountTime(); state = initialState(); run = undefined; stopClock(); revision++; save(); recordUserChange(undefined, undefined, true);
+					const existed = state.goal !== null; accountTime(); state = initialState(modelModifyAllowed()); run = undefined; stopClock(); revision++; save(); recordUserChange(undefined, undefined, true);
 					context.ui.notify(existed ? "Goal cleared" : "No goal to clear", "info"); return;
 				}
 				if (arg === "pause" || arg === "resume") {
 					setStatus(arg === "pause" ? "paused" : "active"); recordUserChange(undefined, state.goal!.status);
-					context.ui.notify(goalStatusText(state.goal!), "info"); start(context); return;
+					context.ui.notify(goalStatusText(state.goal!, modelModifyAllowed()), "info"); start(context); return;
 				}
 				const editing = arg === "edit";
 				if (editing && !state.goal) throw new Error(`No goal is currently set.\n${USAGE}`);
@@ -452,7 +480,7 @@ export function registerGoal(pi: ExtensionAPI, options: { liveWorkerUsage?: bool
 					recordUserChange(objective, state.goal!.status);
 					if (!context.isIdle() && state.goal!.status === "active") send(updatedPrompt(state.goal!));
 				} else { create(objective, null, objectiveFile); recordUserChange(objective, "active"); }
-				context.ui.notify(goalStatusText(state.goal!), "info"); start(context);
+				context.ui.notify(goalStatusText(state.goal!, modelModifyAllowed()), "info"); start(context);
 			} catch (error) { context.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
 		},
 	});
