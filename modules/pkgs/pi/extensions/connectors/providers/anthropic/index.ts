@@ -24,7 +24,7 @@ function usageWindow(value: AnthropicWindow | null | undefined, limitWindowSecon
 	return { usedPercent: value.utilization, limitWindowSeconds, resetAt: resetMs / 1000 };
 }
 
-// Weekly is primary so the footer's reset countdown is the weekly one, as with OpenAI.
+// Weekly is primary (listed first in the footer and the default usage-tool window), as with OpenAI.
 export function normalizeAnthropicUsage(usage: AnthropicUsage | null): ProviderUsage {
 	return {
 		primary: usageWindow(usage?.seven_day, WEEK_SECONDS),

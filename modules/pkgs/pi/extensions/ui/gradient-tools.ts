@@ -23,6 +23,7 @@ import {
   Text,
   TuiAltScreen,
   type TuiMouseEvent,
+  type TUI,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
@@ -56,6 +57,9 @@ const ROW_HEIGHT_IN_COLUMNS = 2;
 const PADDING_COLUMNS = PADDING_ROWS * ROW_HEIGHT_IN_COLUMNS;
 
 const ASSISTANT_MARK = "•";
+// Same frames and pace as pi-tui's Loader, so live groups spin like pi's working indicator.
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_INTERVAL_MS = 80;
 const USER_MARK = "›";
 const MARK_WIDTH = 2;
 const DEFAULT_OUTPUT_PAD = 1;
@@ -74,6 +78,8 @@ type GradientTool = Component & {
   toolDefinition?: { renderShell?: string };
   selfRenderHeight?: number;
   selfRenderContainer: Container;
+  /** ToolExecutionComponent's own TUI handle. */
+  ui?: TUI;
   handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]>;
 };
 
@@ -786,10 +792,39 @@ class GroupExpansion {
   }
 }
 
+// Frames follow the wall clock, so every spinner on screen agrees however often it renders.
+// Screens that drew a spinner are redrawn next frame; the timer stops once none draw one.
+class SpinnerClock {
+  private readonly drawn = new Set<TUI>();
+  private timer: ReturnType<typeof setInterval> | undefined;
+
+  frame(tui: TUI | undefined): string {
+    if (tui) {
+      this.drawn.add(tui);
+      this.timer ??= setInterval(() => this.tick(), SPINNER_INTERVAL_MS);
+      this.timer.unref?.();
+    }
+    return SPINNER_FRAMES[Math.floor(Date.now() / SPINNER_INTERVAL_MS) % SPINNER_FRAMES.length];
+  }
+
+  private tick(): void {
+    const tuis = [...this.drawn];
+    this.drawn.clear();
+    if (tuis.length === 0) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    for (const tui of tuis) tui.requestRender();
+  }
+}
+
+const spinnerClock = new SpinnerClock();
+
 class ToolGroupBlock implements Component {
   private theme: Theme | undefined;
   private summary = "";
   private live = false;
+  private tui: TUI | undefined;
   private columns: Columns = { mark: DEFAULT_OUTPUT_PAD, content: DEFAULT_OUTPUT_PAD + MARK_WIDTH };
   private readonly onClick: () => void;
 
@@ -797,17 +832,20 @@ class ToolGroupBlock implements Component {
     this.onClick = onClick;
   }
 
-  show(theme: Theme, summary: string, columns: Columns, live: boolean): this {
+  show(theme: Theme, summary: string, columns: Columns, live: boolean, tui: TUI | undefined): this {
     this.theme = theme;
     this.summary = summary;
     this.columns = columns;
     this.live = live;
+    this.tui = tui;
     return this;
   }
 
   render(width: number): string[] {
     if (!this.theme) return [];
-    const bullet = this.theme.fg(this.live ? "accent" : "dim", ASSISTANT_MARK);
+    const bullet = this.live
+      ? this.theme.fg("accent", spinnerClock.frame(this.tui))
+      : this.theme.fg("dim", ASSISTANT_MARK);
     const mark = `${" ".repeat(this.columns.mark)}${bullet} `;
     const room = Math.max(1, width - this.columns.content);
     return ["", mark + truncateToWidth(this.summary, room, ELLIPSIS)];
@@ -903,7 +941,8 @@ export default function (pi: ExtensionAPI) {
     running: boolean,
   ) => {
     const { header, body } = viewsOf(entry.group, expansion);
-    header.show(theme, groupSummary(entry.group, theme), transcriptColumns, isLive(entry.group, running));
+    const live = isLive(entry.group, running);
+    header.show(theme, groupSummary(entry.group, theme), transcriptColumns, live, entry.group.tools[0].ui);
     const members = entry.members.map((item) => ({ component: zoned(item), branches: isWork(item) }));
     return entry.expanded ? [header, body.show(theme, members, transcriptColumns.content)] : [header];
   };

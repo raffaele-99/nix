@@ -57,9 +57,10 @@ function compactNumber(value: string): string {
 export function formatUsage(label: string, usage: ProviderUsage, now = Date.now()): string {
 	const parts = [label];
 	for (const window of [usage.primary, usage.secondary]) {
-		if (window) parts.push(`${windowName(window.limitWindowSeconds)} ${Math.round(100 - window.usedPercent)}% left`);
+		if (!window) continue;
+		parts.push(`${windowName(window.limitWindowSeconds)} ${Math.round(100 - window.usedPercent)}% left`);
+		parts.push(`reset ${resetCountdown(window.resetAt, now)}`);
 	}
-	if (usage.primary) parts.push(`reset ${resetCountdown(usage.primary.resetAt, now)}`);
 	if (usage.credits?.unlimited) parts.push("unlimited credits");
 	else if (usage.credits?.balance !== undefined) {
 		parts.push(/^-?\$/.test(usage.credits.balance)
