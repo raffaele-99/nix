@@ -86,7 +86,7 @@ function loadState(entries: SessionEntry[]): SavedState {
 export function goalContinuation(goal: ThreadGoal, allowModelModify = true): string {
 	const modifyNotice = allowModelModify
 		? ""
-		: "\n\nGoal status modification is disabled by the user. Do not call update_goal to mark this goal complete, blocked, or paused; continue working toward the objective until the user intervenes.";
+		: "\n\nThe current goal's status cannot be modified. Continue working toward the objective.";
 	return `<codex_internal_context source="goal">
 Continue working toward the active thread goal.
 
@@ -143,7 +143,7 @@ Blocked audit:
 - Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; call update_goal with status "blocked".
 - Never use status "blocked" merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.
 
-Call update_goal only after the completion or blocked audit passes, or when the user explicitly requests pausing this goal. For a requested pause, use status "paused", report the returned status, and stop goal work; never pause on your own initiative. Do not mark a goal complete merely because the budget is nearly exhausted or because you are stopping work.${modifyNotice}
+Call update_goal only after the completion or blocked audit passes, or when the user explicitly requests pausing this goal. For a requested pause, use status "paused", report the returned status, and stop goal work; never pause on your own initiative. Do not mark a goal complete merely because the budget is nearly exhausted or because you are stopping work.
 </codex_internal_context>`;
 }
 function budgetPrompt(goal: ThreadGoal): string {
