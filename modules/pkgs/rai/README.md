@@ -45,8 +45,8 @@ Normal mode is vi-style:
 
 | Key | Action |
 |---|---|
-| `h` / `l` | Previous / next node |
-| `j` / `k` | Child / parent |
+| `Left` / `Right` | Previous / next node |
+| `Down` / `Up` | Child / parent |
 | `gg` / `G` | Top / bottom |
 | `Enter` | Open selected node |
 | `Ctrl+N` / `Ctrl+P` | Next / previous generation |
