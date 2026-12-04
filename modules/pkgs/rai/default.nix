@@ -1,5 +1,7 @@
 {
   callPackage,
+  fetchurl,
+  gnutar,
   installShellFiles,
   runtimeShell,
   writeShellApplication,
@@ -17,13 +19,46 @@ let
   agentWorkspace = (callPackage ./agent/_Cargo.nix { }).workspaceMembers;
   agent = agentWorkspace.rai-cli.build;
 
-  piBridge = runCommand "rai-pi-bridge" { } ''
-    mkdir -p $out/lib/node_modules/@earendil-works $out/bin
-    cp ${./pi-bridge.mjs} $out/lib/pi-bridge.mjs
-    ln -s ${pi-coding-agent}/lib/node_modules/pi-monorepo \
-      $out/lib/node_modules/@earendil-works/pi-coding-agent
-    ln -s ${pi-coding-agent}/lib/node_modules/pi-monorepo/node_modules/@earendil-works/pi-ai \
+  # nixpkgs' pi-coding-agent omits the workspace's pi-schema package, but pi-ai
+  # imports it. Vendor it and keep the bridge's module tree self-contained.
+  piSchema = fetchurl {
+    url = "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-${pi-coding-agent.version}.tgz";
+    hash = "sha256-hh923YROkLalBn3C2Cop/THDLN6PPLAwzYGZ7ZQGt48=";
+  };
+
+  piBridge = runCommand "rai-pi-bridge" { nativeBuildInputs = [ gnutar ]; } ''
+    mkdir -p $out/lib/pi-monorepo $out/lib/node_modules/@earendil-works $out/bin
+
+    (cd ${pi-coding-agent}/lib/node_modules/pi-monorepo && tar -cf - --exclude=./node_modules .) \
+      | tar -xf - -C $out/lib/pi-monorepo
+    chmod -R u+w $out/lib/pi-monorepo
+
+    mkdir -p $out/lib/pi-monorepo/node_modules/@earendil-works
+    cp -r ${pi-coding-agent}/lib/node_modules/pi-monorepo/node_modules/@earendil-works/. \
+      $out/lib/pi-monorepo/node_modules/@earendil-works/
+    chmod -R u+w $out/lib/pi-monorepo/node_modules/@earendil-works
+
+    for entry in ${pi-coding-agent}/lib/node_modules/pi-monorepo/node_modules/*; do
+      name=$(basename "$entry")
+      if [ "$name" != "@earendil-works" ]; then
+        ln -s "$entry" "$out/lib/pi-monorepo/node_modules/$name"
+      fi
+    done
+
+    mkdir -p $out/lib/pi-monorepo/node_modules/@earendil-works/pi-schema
+    tar -xzf ${piSchema} \
+      -C $out/lib/pi-monorepo/node_modules/@earendil-works/pi-schema \
+      --strip-components=1
+
+    ln -s $out/lib/pi-monorepo \
+      $out/lib/pi-monorepo/node_modules/@earendil-works/pi-coding-agent
+    ln -s $out/lib/pi-monorepo $out/lib/node_modules/@earendil-works/pi-coding-agent
+    ln -s $out/lib/pi-monorepo/node_modules/@earendil-works/pi-ai \
       $out/lib/node_modules/@earendil-works/pi-ai
+    ln -s $out/lib/pi-monorepo/node_modules/@earendil-works/pi-schema \
+      $out/lib/node_modules/@earendil-works/pi-schema
+
+    cp ${./pi-bridge.mjs} $out/lib/pi-bridge.mjs
     cat > $out/bin/rai-pi-bridge <<EOF
     #!${runtimeShell}
     exec ${nodejs_22}/bin/node $out/lib/pi-bridge.mjs
