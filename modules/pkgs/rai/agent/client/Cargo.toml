@@ -1,0 +1,8 @@
+[package]
+name = "rai-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rai-protocol.workspace = true
+tokio.workspace = true

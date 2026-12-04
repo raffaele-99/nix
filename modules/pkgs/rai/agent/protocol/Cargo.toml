@@ -1,0 +1,11 @@
+[package]
+name = "rai-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rai-ai.workspace = true
+rai-tree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

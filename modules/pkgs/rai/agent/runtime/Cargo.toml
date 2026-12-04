@@ -1,0 +1,16 @@
+[package]
+name = "rai-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rai-agent.workspace = true
+rai-ai.workspace = true
+rai-protocol.workspace = true
+rai-sandbox.workspace = true
+rai-tree.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

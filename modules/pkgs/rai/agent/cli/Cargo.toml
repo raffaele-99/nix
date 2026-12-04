@@ -1,0 +1,19 @@
+[package]
+name = "rai-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rai-agent"
+path = "src/main.rs"
+
+[dependencies]
+rai-agent.workspace = true
+rai-ai.workspace = true
+rai-client.workspace = true
+rai-runtime.workspace = true
+rai-tree.workspace = true
+rai-tui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

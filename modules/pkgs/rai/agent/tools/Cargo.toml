@@ -1,0 +1,15 @@
+[package]
+name = "rai-tools"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rai-tools"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wait-timeout.workspace = true

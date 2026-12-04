@@ -32,6 +32,11 @@ in
       (callPackage ../pkgs/bx { })
       (callPackage ../pkgs/bxs { })
       (callPackage ../pkgs/pi { nixpkgsRev = config.system.nixpkgsRevision; })
+      (callPackage ../pkgs/rai {
+        nixpkgsRev = config.system.nixpkgsRevision;
+        pi = callPackage ../pkgs/pi { nixpkgsRev = config.system.nixpkgsRevision; };
+        bx = callPackage ../pkgs/bx { };
+      })
 
       # xcvbjkepe
       nixfmt

@@ -105,6 +105,11 @@
       packages.aarch64-darwin.bxs = nixpkgs.legacyPackages.aarch64-darwin.callPackage ./modules/pkgs/bxs { };
       packages.aarch64-darwin.luca = nixpkgs.legacyPackages.aarch64-darwin.callPackage ./modules/pkgs/luca { };
       packages.aarch64-darwin.pi = darwinPkgs.callPackage ./modules/pkgs/pi { nixpkgsRev = nixpkgs.rev; };
+      packages.aarch64-darwin.rai = darwinPkgs.callPackage ./modules/pkgs/rai {
+        nixpkgsRev = nixpkgs.rev;
+        pi = self.packages.aarch64-darwin.pi;
+        bx = self.packages.aarch64-darwin.bx;
+      };
       packages.aarch64-darwin.pi2 = pi2.packages.aarch64-darwin.default;
       packages.aarch64-darwin.diu = diu;
       apps.aarch64-darwin.pi2 = {
@@ -121,6 +126,11 @@
         type = "app";
         program = "${self.packages.aarch64-darwin.pi}/bin/pi";
         meta.description = "Run Pi with its tools in a Docker sandbox, or natively with --no-sandbox";
+      };
+      apps.aarch64-darwin.rai = {
+        type = "app";
+        program = "${self.packages.aarch64-darwin.rai}/bin/rai";
+        meta.description = "Run the rai terminal agent with Docker-backed sandboxes";
       };
       apps.aarch64-darwin.tart = {
         type = "app";
