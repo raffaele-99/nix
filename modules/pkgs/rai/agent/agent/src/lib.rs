@@ -99,8 +99,8 @@ pub struct RunContext<'a> {
     pub cancel: &'a CancellationToken,
     pub steer_pending: &'a (dyn Fn() -> bool + Sync),
     pub turn_end: &'a (dyn Fn(&Node) -> TurnEnd + Sync),
-    pub goal: bool,
-    pub goal_complete: &'a (dyn Fn() + Sync),
+    pub goal: &'a (dyn Fn() -> bool + Sync),
+    pub goal_complete: &'a (dyn Fn() -> Result<(), &'static str> + Sync),
     pub spawner: Option<&'a dyn task::Spawner>,
 }
 
@@ -203,7 +203,7 @@ impl Agent {
             let context = json!({
                 "systemPrompt": system_prompt,
                 "messages": build_messages(&path),
-                "tools": self.tools.definitions(goal),
+                "tools": self.tools.definitions(goal()),
             });
 
             let mut node = Node {
@@ -442,9 +442,12 @@ impl Agent {
             return (ToolResult::new(error.clone(), true), ToolEnd::Done);
         }
         let cancel = ctx.cancel;
-        if call.name == goal::NAME && ctx.goal {
-            (ctx.goal_complete)();
-            return (ToolResult::new(goal::RESULT, false), ToolEnd::Done);
+        if call.name == goal::NAME && (ctx.goal)() {
+            let result = match (ctx.goal_complete)() {
+                Ok(()) => ToolResult::new(goal::RESULT, false),
+                Err(message) => ToolResult::new(message, true),
+            };
+            return (result, ToolEnd::Done);
         }
         match (call.name.as_str(), &self.tools.web_search, ctx.spawner) {
             (bash::NAME, _, _) if self.tools.bash => {

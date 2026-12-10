@@ -234,6 +234,7 @@ async fn handle_request(rt: &Runtime, conn: ConnId, request: Request) -> Result<
         Request::GoalLastLap { value } => rt.goal_last_lap(value),
         Request::GoalLimit { limit } => rt.goal_limit(limit),
         Request::GoalHandover => rt.goal_handover(),
+        Request::GoalLock => Ok(rt.toggle_goal_lock()),
         Request::GoalCancel => rt.goal_cancel(),
         Request::Abort { generation } => Ok(Response::Dequeued(rt.abort(&generation)?)),
         Request::Queue {

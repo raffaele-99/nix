@@ -2005,6 +2005,11 @@ impl App {
             "goal-resume" if args.is_empty() => self.start_goal(None),
             "goal-resume" => self.error("/goal-resume takes no arguments"),
             "goal-limit" => self.set_goal_limit(&args),
+            "goal-lock" if args.is_empty() => {
+                self.editor.take();
+                self.send(Request::GoalLock, Pending::Goal);
+            }
+            "goal-lock" => self.error("/goal-lock takes no arguments"),
             "goal-last-lap" => self.goal_last_lap(&args),
             "subagent-model" | "parent" => {
                 self.editor.take();
@@ -2117,18 +2122,21 @@ impl App {
 
     pub fn goal_label(&self) -> Option<String> {
         let goal = self.goal.as_ref()?;
-        Some(
-            if goal.retrying {
-                "goal (retrying)"
-            } else if goal.handover {
-                "goal (handover)"
-            } else if goal.last_lap {
-                "goal (last lap)"
-            } else {
-                "goal"
-            }
-            .to_string(),
-        )
+        let state = if goal.retrying {
+            Some("retrying".to_string())
+        } else if goal.handover {
+            Some("handover".to_string())
+        } else if goal.last_lap {
+            Some("last lap".to_string())
+        } else {
+            None
+        };
+        let locked = goal.locked.then(|| "locked".to_string());
+        let parts = [state, locked].into_iter().flatten().collect::<Vec<_>>();
+        Some(match parts.is_empty() {
+            true => "goal".to_string(),
+            false => format!("goal ({})", parts.join(", ")),
+        })
     }
 
     fn toggle_clear(&mut self) {

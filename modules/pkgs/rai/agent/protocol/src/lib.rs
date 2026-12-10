@@ -49,6 +49,7 @@ pub enum Request {
     },
     GoalLastLap { value: Option<bool> },
     GoalLimit { limit: Option<f64> },
+    GoalLock,
     GoalHandover,
     GoalCancel,
     Abort { generation: String },
@@ -104,6 +105,8 @@ pub struct GoalInfo {
     pub objective: String,
     pub lap: u32,
     pub last_lap: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub handover: bool,
     pub retrying: bool,
     pub limit: Option<f64>,

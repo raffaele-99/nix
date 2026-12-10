@@ -41,6 +41,10 @@ pub const COMMANDS: &[Command] = &[
         description: "Hand over to a fresh context at a context usage percentage (e.g. 50%, off or now)",
     },
     Command {
+        name: "goal-lock",
+        description: "Toggle whether the agent can mark the goal complete",
+    },
+    Command {
         name: "goal-last-lap",
         description: "Let the current goal finish without resetting the context (on/off, toggles by default)",
     },

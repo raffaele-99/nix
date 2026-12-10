@@ -57,10 +57,11 @@ pub(crate) struct Goal {
 }
 
 impl Goal {
-    fn info(&self) -> GoalInfo {
+    fn info(&self, locked: bool) -> GoalInfo {
         GoalInfo {
             objective: self.objective.clone(),
             lap: self.lap,
+            locked,
             last_lap: self.last_lap,
             handover: self.handover.is_some() || self.handover_now,
             retrying: self.retrying,
@@ -73,9 +74,24 @@ impl Goal {
 pub(crate) struct Goals {
     active: Option<Goal>,
     last: Option<String>,
+    locked: bool,
 }
 
 impl Goals {
+    fn info(&self) -> Option<GoalInfo> {
+        self.active.as_ref().map(|g| g.info(self.locked))
+    }
+
+    fn check_completion(&self, generation: &str) -> Result<(), &'static str> {
+        if !self.owns(generation) {
+            return Err("No active goal for this generation.");
+        }
+        if self.locked {
+            return Err("The current goal's status cannot be modified. Continue working toward the objective.");
+        }
+        Ok(())
+    }
+
     pub(crate) fn waiting(&self) -> bool {
         self.active.as_ref().is_some_and(|g| g.generation.is_none())
     }
@@ -102,12 +118,12 @@ pub(crate) struct Started {
 
 impl Runtime {
     pub fn goal_info(&self) -> Option<GoalInfo> {
-        self.inner.goals.lock().unwrap().active.as_ref().map(Goal::info)
+        self.inner.goals.lock().unwrap().info()
     }
 
     fn publish_goal(&self, goals: &Goals, notice: Option<String>) {
         let _ = self.inner.events.send(Event::GoalChanged {
-            goal: goals.active.as_ref().map(Goal::info),
+            goal: goals.info(),
             notice,
         });
     }
@@ -147,11 +163,19 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn goal_complete(&self, generation: &str) {
+    pub(crate) fn goal_complete(&self, generation: &str) -> Result<(), &'static str> {
         let mut goals = self.inner.goals.lock().unwrap();
-        if goals.owns(generation) {
-            self.end_goal_locked(&mut goals, "Goal complete.");
-        }
+        goals.check_completion(generation)?;
+        self.end_goal_locked(&mut goals, "Goal complete.");
+        Ok(())
+    }
+
+    pub fn toggle_goal_lock(&self) -> Response {
+        let mut goals = self.inner.goals.lock().unwrap();
+        goals.locked = !goals.locked;
+        let notice = if goals.locked { "Goal lock on." } else { "Goal lock off." };
+        self.publish_goal(&goals, Some(notice.to_string()));
+        Response::Ok
     }
 
     pub(crate) fn goal_follow(&self, from: &str, to: &str) {
@@ -226,7 +250,6 @@ impl Runtime {
                 &launch,
                 VecDeque::new(),
                 false,
-                true,
             )
             .await;
         let (user, generation, cancel) = match started {
@@ -486,7 +509,6 @@ impl Runtime {
                 &launch,
                 VecDeque::new(),
                 reset,
-                true,
             )
             .await;
         match started {
@@ -504,5 +526,34 @@ impl Runtime {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_checks_live_lock_and_goal_owner() {
+        let mut goals = Goals {
+            active: Some(Goal {
+                objective: "test".into(), conn: 1,
+                params: LaunchParams {
+                    sandbox: "session".into(), model: "test".into(), thinking: "off".into(),
+                    daybreak: None, subagent_model: Default::default(),
+                },
+                limit: None, last_lap: false, handover_now: false, handover: None, lap: 1,
+                failures: 0, generation: Some("owner".into()), leaf: None, retrying: false,
+                cancel: CancellationToken::new(),
+            }),
+            ..Goals::default()
+        };
+        assert_eq!(goals.check_completion("owner"), Ok(()));
+        goals.locked = true;
+        assert!(goals.info().unwrap().locked);
+        assert_eq!(goals.check_completion("owner"), Err("The current goal's status cannot be modified. Continue working toward the objective."));
+        goals.locked = false;
+        assert_eq!(goals.check_completion("owner"), Ok(()));
+        assert!(goals.check_completion("other").is_err());
     }
 }

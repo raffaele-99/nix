@@ -48,7 +48,6 @@ struct Running {
     cancel: CancellationToken,
     queue: VecDeque<Queued>,
     accepting: bool,
-    goal: bool,
 }
 
 impl Running {
@@ -375,7 +374,7 @@ impl Runtime {
         };
         self.cancel_goal_for_parent(parent.as_ref());
         let (user, generation, cancel) = self
-            .start_generation(parent, text, None, &launch, VecDeque::new(), reset, false)
+            .start_generation(parent, text, None, &launch, VecDeque::new(), reset)
             .await?;
         tokio::spawn(
             self.clone()
@@ -450,7 +449,6 @@ impl Runtime {
         launch: &Launch,
         queue: VecDeque<Queued>,
         reset: bool,
-        goal: bool,
     ) -> Result<(Node, Generation, CancellationToken), String> {
         let bash = UserBash::parse(&text);
         let status = if bash.is_some() {
@@ -504,7 +502,6 @@ impl Runtime {
                 cancel: cancel.clone(),
                 queue,
                 accepting: true,
-                goal,
             },
         );
         let started = generation.clone();
@@ -645,13 +642,6 @@ impl Runtime {
         mut cancel: CancellationToken,
     ) {
         loop {
-            let goal = self
-                .inner
-                .gens
-                .lock()
-                .unwrap()
-                .get(&generation.id)
-                .is_some_and(|r| r.goal);
             let outcome = if user.user_bash().is_some() {
                 self.run_bash(user, launch.sandbox.as_ref(), &cancel).await
             } else {
@@ -686,7 +676,7 @@ impl Runtime {
                             cancel: &cancel,
                             steer_pending: &steer_pending,
                             turn_end: &turn_end,
-                            goal,
+                            goal: &|| self.goal_owns(&id),
                             goal_complete: &goal_complete,
                             spawner: self.inner.agent.tools.task.then_some(&spawner as &dyn Spawner),
                         },
@@ -721,9 +711,8 @@ impl Runtime {
             let mut retry = None;
             if let Some((queued, rest)) = next {
                 let parent = Some(generation.leaf_node_id.clone());
-                let goal = goal && self.goal_owns(&generation.id);
                 match self
-                    .start_generation(parent, queued.text, Some(ForkKind::Tail), &launch, rest, false, goal)
+                    .start_generation(parent, queued.text, Some(ForkKind::Tail), &launch, rest, false)
                     .await
                 {
                     Ok(started) => {
