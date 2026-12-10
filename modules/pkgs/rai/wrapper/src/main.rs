@@ -1,4 +1,6 @@
-use clap::{CommandFactory, Parser};
+use std::{os::unix::process::CommandExt, process::Command};
+
+use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
 use crate::{flags::Flags, workspace::Workspace};
@@ -17,10 +19,22 @@ mod supervisor;
 mod volumes;
 mod workspace;
 
+#[derive(Subcommand, Debug)]
+enum Action {
+    /// Log in on the host using Pi's credential store (no sandbox required)
+    Login {
+        #[arg(value_parser = ["anthropic-console"], default_value = "anthropic-console")]
+        provider: String,
+    },
+}
+
 /// rai sandbox wrapper
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 pub struct Args {
+    #[command(subcommand)]
+    action: Option<Action>,
+
     /// Generate shell completions for the given shell
     #[arg(long, value_name = "SHELL")]
     completions: Option<Shell>,
@@ -86,6 +100,12 @@ fn run() -> Result<(), String> {
         let name = cmd.get_name().to_string();
         clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
         return Ok(());
+    }
+
+    if let Some(Action::Login { provider }) = &args.action {
+        let bridge = std::env::var_os("SPRRW_RAI_PI_BRIDGE").ok_or("SPRRW_RAI_PI_BRIDGE is not set")?;
+        let error = Command::new(bridge).args(["login", provider]).exec();
+        return Err(format!("Failed to start provider login: {error}"));
     }
 
     let flags = Flags::from_args(&args)?;

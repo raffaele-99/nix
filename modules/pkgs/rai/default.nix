@@ -2,6 +2,7 @@
   callPackage,
   fetchurl,
   gnutar,
+  esbuild,
   installShellFiles,
   runtimeShell,
   writeShellApplication,
@@ -26,7 +27,7 @@ let
     hash = "sha256-hh923YROkLalBn3C2Cop/THDLN6PPLAwzYGZ7ZQGt48=";
   };
 
-  piBridge = runCommand "rai-pi-bridge" { nativeBuildInputs = [ gnutar ]; } ''
+  piBridge = runCommand "rai-pi-bridge" { nativeBuildInputs = [ gnutar esbuild ]; } ''
     mkdir -p $out/lib/pi-monorepo $out/lib/node_modules/@earendil-works $out/bin
 
     (cd ${pi-coding-agent}/lib/node_modules/pi-monorepo && tar -cf - --exclude=./node_modules .) \
@@ -58,10 +59,13 @@ let
     ln -s $out/lib/pi-monorepo/node_modules/@earendil-works/pi-schema \
       $out/lib/node_modules/@earendil-works/pi-schema
 
+    # Use the same OAuth implementation and model catalog as the Pi extension.
+    esbuild ${../pi/extensions/connectors}/providers/anthropic/console.ts \
+      --bundle --platform=node --format=esm --outfile=$out/lib/anthropic-console.mjs
     cp ${./pi-bridge.mjs} $out/lib/pi-bridge.mjs
     cat > $out/bin/rai-pi-bridge <<EOF
     #!${runtimeShell}
-    exec ${nodejs_22}/bin/node $out/lib/pi-bridge.mjs
+    exec ${nodejs_22}/bin/node $out/lib/pi-bridge.mjs "\$@"
     EOF
     chmod +x $out/bin/rai-pi-bridge
   '';

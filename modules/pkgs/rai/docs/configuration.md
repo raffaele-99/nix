@@ -1,5 +1,11 @@
 # Configuration
 
+## Anthropic Console
+
+Run `rai login anthropic-console` on the host and choose browser or copy-code login. `rai` uses the same `anthropic-console` credential in `~/.pi/agent/auth.json` as Pi: if you already signed in there, you don't need to log in again. This is separate from the `anthropic` subscription provider.
+
+After login, restart any running `rai` workspace and select an `anthropic-console/…` model with `Ctrl+L`. Login does not change `defaultModel`.
+
 ## Sandbox mounts and environment
 
 The global config and a project's `rai-config.json` both accept a `sandbox` object. For example, add this field alongside `defaultModel` in the global config to provide Atom to every Docker sandbox:

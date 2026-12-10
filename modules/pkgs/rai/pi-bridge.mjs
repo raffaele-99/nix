@@ -1,6 +1,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { createInterface as createPrompt } from "node:readline/promises";
+import { Writable } from "node:stream";
+import { anthropicConsoleProvider } from "./anthropic-console.mjs";
 
 const write = process.stdout.write.bind(process.stdout);
 for (const level of ["log", "info", "warn", "debug"]) console[level] = console.error;
@@ -31,6 +34,48 @@ const SESSION_SWEEP_MS = 60 * 1000;
 const send = (msg) => write(`${JSON.stringify(msg)}\n`);
 const message = (e) => (e instanceof Error ? e.message : String(e));
 
+// Login runs in the foreground, never over the agent's JSON protocol.
+async function login(runtime, provider) {
+	if (!process.stdin.isTTY || !process.stderr.isTTY) throw new Error("Login requires an interactive terminal.");
+	const cancel = new AbortController();
+	let hidden = false;
+	const output = new Writable({ write(chunk, _, done) {
+		if (hidden) done(); else process.stderr.write(chunk, done);
+	} });
+	const terminal = createPrompt({ input: process.stdin, output, terminal: true, historySize: 0 });
+	const abort = () => cancel.abort();
+	terminal.on("SIGINT", abort);
+	terminal.on("close", abort);
+	try {
+		await runtime.login(provider, "oauth", {
+			signal: cancel.signal,
+			notify(event) {
+				if (event.type === "auth_url") console.error(`${event.instructions}\n${event.url}`);
+				else if (event.message) console.error(event.message);
+			},
+			async prompt(p) {
+				const signal = p.signal ? AbortSignal.any([cancel.signal, p.signal]) : cancel.signal;
+				console.error(p.message);
+				if (p.type === "select") {
+					for (const [i, option] of p.options.entries()) console.error(`  ${i + 1}. ${option.label}`);
+					for (;;) {
+						const answer = (await terminal.question("Choice [1]: ", { signal })).trim();
+						const option = p.options[Number(answer || "1") - 1];
+						if (option) return option.id;
+					}
+				}
+				hidden = true;
+				try { return await terminal.question("", { signal }); }
+				finally { hidden = false; console.error(); }
+			},
+		});
+		console.error("Logged in to Anthropic Console. Restart any running rai workspace to refresh its model list.");
+	} finally {
+		terminal.close();
+	}
+}
+
+const loggingIn = process.argv[2] === "login";
 let runtime;
 let ModelRuntime;
 let cleanupSessionResources;
@@ -46,6 +91,13 @@ try {
 		modelsPath: join(dir, "models.json"),
 		modelsStorePath: join(dir, "models-store.json"),
 	});
+	const provider = anthropicConsoleProvider();
+	runtime.registerNativeProvider(provider);
+	if (loggingIn) {
+		if (process.argv[3] !== provider.id) throw new Error("Unknown login provider.");
+		await login(runtime, provider.id);
+		process.exit(0);
+	}
 	const error = runtime.getError();
 	if (error) console.error(`pi models: ${error}`);
 
@@ -58,7 +110,8 @@ try {
 	}));
 	send({ type: "ready", models });
 } catch (e) {
-	send({ type: "fatal", error: message(e) });
+	if (loggingIn) console.error(`Login failed: ${message(e).replace(/(HTTP \d+\)):.*$/s, "$1")}`);
+	else send({ type: "fatal", error: message(e) });
 	process.exit(1);
 }
 
