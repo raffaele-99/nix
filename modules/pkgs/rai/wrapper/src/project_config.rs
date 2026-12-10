@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::daybreak::Daybreak;
+use crate::{config::SandboxConfig, daybreak::Daybreak};
 
 pub const CONFIG_FILE: &str = "rai-config.json";
 pub const AGENTS_FILE: &str = "AGENTS.md";
@@ -17,6 +17,9 @@ pub const AGENTS_FILE: &str = "AGENTS.md";
 pub struct Project {
     pub config: Option<RaiConfig>,
     pub agents_md: Option<String>,
+    // Compare effective sandbox settings without persisting environment values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -24,6 +27,8 @@ pub struct Project {
 pub struct RaiConfig {
     #[serde(default)]
     pub git: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     pub models_list: Option<ModelsList>,
     pub daybreak: Option<Daybreak>,
     pub subagent_model: Option<SubagentModel>,

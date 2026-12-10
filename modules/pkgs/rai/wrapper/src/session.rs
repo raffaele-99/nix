@@ -12,6 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    config::SandboxConfig,
     flags::Mode,
     sandbox, signals,
     workspace::{Profile, Workspace},
@@ -26,6 +27,7 @@ struct SandboxPlan {
     workspace: String,
     dir: PathBuf,
     id: String,
+    sandbox: SandboxConfig,
 }
 
 pub fn new_id() -> Result<String, String> {
@@ -36,11 +38,12 @@ pub fn new_id() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn spawn(workspace: &Workspace, id: &str) -> Result<Child, String> {
+pub fn spawn(workspace: &Workspace, id: &str, sandbox: &SandboxConfig) -> Result<Child, String> {
     let plan = serde_json::to_string(&SandboxPlan {
         workspace: workspace.name.clone(),
         dir: workspace.dir.clone(),
         id: id.to_string(),
+        sandbox: sandbox.clone(),
     })
     .expect("Failed to serialize sandbox plan");
 
@@ -91,7 +94,7 @@ pub fn run() -> Result<(), String> {
         profile: Profile::Standard,
     };
 
-    let mut sandbox = match sandbox::spawn(&workspace, &plan.id, Mode::Session) {
+    let mut sandbox = match sandbox::spawn(&workspace, &plan.id, Mode::Session, &plan.sandbox) {
         Ok(sandbox) => sandbox,
         Err(e) => {
             sandbox::cleanup(&workspace, &plan.id);

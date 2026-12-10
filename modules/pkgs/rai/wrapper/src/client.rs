@@ -26,7 +26,7 @@ const START_ATTEMPTS: usize = 3;
 pub fn launch(workspace: &Workspace, flags: &Flags) -> Result<(), String> {
     let mut session = if workspace.cwd.is_none() && workspace.profile.sandboxed() {
         let id = session::new_id()?;
-        let child = session::spawn(workspace, &id)?;
+        let child = session::spawn(workspace, &id, &flags.sandbox)?;
         Some((id, child))
     } else {
         None
@@ -35,7 +35,7 @@ pub fn launch(workspace: &Workspace, flags: &Flags) -> Result<(), String> {
     let result = (|| {
         let launch_lock = lock::open(&workspace.launch_lock())?;
         lock::lock(&launch_lock)?;
-        let hold = connect_or_start(workspace, &flags.project)?;
+        let hold = connect_or_start(workspace, flags)?;
         drop(launch_lock);
 
         if let Some((id, child)) = &mut session {
@@ -56,17 +56,17 @@ pub fn launch(workspace: &Workspace, flags: &Flags) -> Result<(), String> {
     result
 }
 
-fn connect_or_start(workspace: &Workspace, project: &Project) -> Result<UnixStream, String> {
+fn connect_or_start(workspace: &Workspace, flags: &Flags) -> Result<UnixStream, String> {
     for _ in 0..START_ATTEMPTS {
         let server_lock = lock::open(&workspace.server_lock())?;
 
         if lock::try_lock(&server_lock)? {
-            let hold = supervisor::spawn(workspace, server_lock, project)?;
+            let hold = supervisor::spawn(workspace, server_lock, &flags.project, &flags.sandbox)?;
             return Ok(drain(hold));
         }
 
         if let Some(hold) = hold_connection(&workspace.socket()) {
-            check_snapshot(workspace, project)?;
+            check_snapshot(workspace, &flags.project)?;
             return Ok(drain(hold));
         }
 
@@ -83,7 +83,7 @@ fn check_snapshot(workspace: &Workspace, project: &Project) -> Result<(), String
     let running = fs::read_to_string(workspace.project_config_snapshot()).unwrap_or_default();
     if running != project_config::snapshot(project) {
         return Err(format!(
-            "{} or {} changed; exit all rai clients for this workspace to apply it",
+            "Sandbox settings, {} or {} changed; exit all rai clients for this workspace to apply it",
             project_config::CONFIG_FILE,
             project_config::AGENTS_FILE
         ));

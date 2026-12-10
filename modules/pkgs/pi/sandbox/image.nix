@@ -176,7 +176,7 @@ let
       WorkingDir = "/workspace";
       Env = [
         "HOME=/root"
-        "PATH=${pythonUserBase}/bin:${lib.makeBinPath imagePackages}"
+        "PATH=${pythonUserBase}/bin:${lib.makeBinPath imagePackages}:/opt/rai/bin"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         "NIX_SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
       ] ++ lib.mapAttrsToList (name: value: "${name}=${value}") pythonEnvForReadOnlyRoot;

@@ -48,6 +48,9 @@ enum Config {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UserConfig {
     default_model: String,
+    // Applied by the host wrapper when it creates Docker containers.
+    #[serde(rename = "sandbox", default)]
+    _sandbox: Option<serde::de::IgnoredAny>,
 }
 
 fn main() {

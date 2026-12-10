@@ -6,7 +6,19 @@ pub enum VolAccess {
 }
 
 pub fn volume(host: impl Display, guest: impl Display, access: VolAccess) -> [String; 2] {
-    let mut mount = format!("type=bind,source={host},target={guest}");
+    // Docker parses --mount as CSV, even when invoked without a shell.
+    fn field(s: String) -> String {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s
+        }
+    }
+    let mut mount = format!(
+        "type=bind,{},{}",
+        field(format!("source={host}")),
+        field(format!("target={guest}"))
+    );
     if matches!(access, VolAccess::Ro) {
         mount.push_str(",readonly");
     }

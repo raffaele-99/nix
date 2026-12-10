@@ -2,6 +2,7 @@ use std::env;
 
 use crate::{
     Args,
+    config::{self, SandboxConfig},
     daybreak::Daybreak,
     project_config::{self, GoalLimit, Project, SubagentModel},
     workspace::Profile,
@@ -38,7 +39,6 @@ impl Mode {
             Mode::None => unreachable!("no sandbox has no id"),
         }
     }
-
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +51,7 @@ pub struct Flags {
     pub default_goal: Option<String>,
     pub goal_limit: Option<GoalLimit>,
     pub project: Project,
+    pub sandbox: SandboxConfig,
 }
 
 impl Flags {
@@ -64,7 +65,7 @@ impl Flags {
         };
 
         let share_cwd = profile.sandboxed() && (args.cwd || args.ro_cwd || args.git);
-        let (project, agents_md) = if share_cwd {
+        let (mut project, agents_md) = if share_cwd {
             let cwd = env::current_dir()
                 .map_err(|e| format!("Failed to resolve the current directory: {e}"))?;
             (
@@ -73,6 +74,14 @@ impl Flags {
             )
         } else {
             (None, None)
+        };
+        let sandbox = if profile.sandboxed() {
+            let overrides = project
+                .as_mut()
+                .and_then(|(path, config)| config.sandbox.take().map(|s| (path.as_path(), s)));
+            SandboxConfig::load(&config::path()?, overrides)?
+        } else {
+            SandboxConfig::default()
         };
         let config_git = project.as_ref().is_some_and(|(_, c)| c.git);
 
@@ -106,9 +115,10 @@ impl Flags {
             None => None,
         };
 
-        if let (Some(key), Some((path, config))) =
-            (subagent_model.as_ref().and_then(SubagentModel::key), &project)
-            && let Some(allowed) = &config.models_list
+        if let (Some(key), Some((path, config))) = (
+            subagent_model.as_ref().and_then(SubagentModel::key),
+            &project,
+        ) && let Some(allowed) = &config.models_list
             && !allowed.iter().any(|m| m == key)
         {
             return Err(format!(
@@ -138,7 +148,13 @@ impl Flags {
             project: Project {
                 config: project.map(|(_, config)| config),
                 agents_md,
+                sandbox_fingerprint: if share_cwd {
+                    sandbox.fingerprint()
+                } else {
+                    None
+                },
             },
+            sandbox,
         })
     }
 

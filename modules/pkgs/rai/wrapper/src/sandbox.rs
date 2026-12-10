@@ -10,6 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    config::SandboxConfig,
     flags::Mode,
     volumes::{VolAccess, ensure_dir, ensure_file, volume},
     workspace::Workspace,
@@ -153,7 +154,12 @@ fn protect_git(cwd: &Path, cmd: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
-pub fn spawn(workspace: &Workspace, id: &str, mode: Mode) -> Result<Running, String> {
+pub fn spawn(
+    workspace: &Workspace,
+    id: &str,
+    mode: Mode,
+    config: &SandboxConfig,
+) -> Result<Running, String> {
     let image = ensure_image()?;
     let container = container_name(workspace, id);
 
@@ -202,6 +208,7 @@ pub fn spawn(workspace: &Workspace, id: &str, mode: Mode) -> Result<Running, Str
     } else {
         cmd.args(["--workdir", "/workspace"]);
     }
+    config.apply(&mut cmd);
     cmd.arg(&image);
 
     let output = cmd

@@ -17,7 +17,7 @@ use tempfile::tempdir;
 
 use crate::{
     client::hold_connection,
-    config,
+    config::{self, SandboxConfig},
     flags::Mode,
     project_config::{self, Project},
     prompt::{subagent_system_prompt, system_prompt},
@@ -41,6 +41,7 @@ struct SupervisorPlan {
     cwd: Option<PathBuf>,
     profile: Profile,
     user_config: PathBuf,
+    sandbox: SandboxConfig,
 }
 
 struct Shared {
@@ -66,7 +67,7 @@ impl Shared {
         self.mode.shared_id()
     }
 
-    fn tick(&mut self, workspace: &Workspace) {
+    fn tick(&mut self, workspace: &Workspace, config: &SandboxConfig) {
         if let Some(sandbox) = &mut self.child {
             match sandbox.child.try_wait() {
                 Ok(None) => return,
@@ -88,7 +89,7 @@ impl Shared {
         }
 
         self.started = Instant::now();
-        match sandbox::spawn(workspace, self.id(), self.mode) {
+        match sandbox::spawn(workspace, self.id(), self.mode, config) {
             Ok(sandbox) => self.child = Some(sandbox),
             Err(e) => {
                 eprintln!("{e}");
@@ -110,6 +111,7 @@ pub fn spawn(
     workspace: &Workspace,
     server_lock: File,
     project: &Project,
+    sandbox: &SandboxConfig,
 ) -> Result<UnixStream, String> {
     let user_config = config::path()?;
 
@@ -126,6 +128,7 @@ pub fn spawn(
         cwd: workspace.cwd.clone(),
         profile: workspace.profile,
         user_config,
+        sandbox: sandbox.clone(),
     })
     .expect("Failed to serialize supervisor plan");
 
@@ -269,7 +272,7 @@ pub fn run() -> Result<(), String> {
         vec![]
     };
     for sandbox in &mut shared {
-        sandbox.tick(&workspace);
+        sandbox.tick(&workspace, &plan.sandbox);
     }
 
     let mut server = match cmd.spawn() {
@@ -302,7 +305,7 @@ pub fn run() -> Result<(), String> {
         }
 
         for sandbox in &mut shared {
-            sandbox.tick(&workspace);
+            sandbox.tick(&workspace, &plan.sandbox);
         }
 
         sleep(Duration::from_millis(100));
