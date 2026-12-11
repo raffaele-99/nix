@@ -30,7 +30,8 @@ pub async fn complete(sandbox: &dyn Sandbox, prefix: &str) -> Vec<Completion> {
                 Some(name) => (name, true),
                 None => (line, false),
             };
-            let keep = !name.is_empty() && name != ".git" && name.to_lowercase().starts_with(&filter);
+            let keep =
+                !name.is_empty() && name != ".git" && name.to_lowercase().starts_with(&filter);
             keep.then(|| Completion {
                 value: format!("{dir}{name}{}", if dir_entry { "/" } else { "" }),
                 dir: dir_entry,

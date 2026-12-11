@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rai_ai::{AssistantMessage, Block, StopReason, ToolCall};
+use rai_ai::{AssistantMessage, Content, PiStop, StopReason};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,21 +11,13 @@ pub const SUBAGENT_TOOL: &str = "subagent";
 const FORK_SELF_RESULT: &str = "Forked into a subagent.";
 const FORK_SIBLING_RESULT: &str = "Running in a separate subagent.";
 const FORK_PENDING_RESULT: &str = "Not yet run.";
+const ACTIVITY_MAX: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     User,
     Turn,
-}
-
-impl NodeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NodeKind::User => "user",
-            NodeKind::Turn => "turn",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,27 +31,6 @@ pub enum NodeStatus {
 }
 
 impl NodeStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NodeStatus::Complete => "complete",
-            NodeStatus::Streaming => "streaming",
-            NodeStatus::RunningTools => "running_tools",
-            NodeStatus::Error => "error",
-            NodeStatus::Aborted => "aborted",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<NodeStatus> {
-        Some(match s {
-            "complete" => NodeStatus::Complete,
-            "streaming" => NodeStatus::Streaming,
-            "running_tools" => NodeStatus::RunningTools,
-            "error" => NodeStatus::Error,
-            "aborted" => NodeStatus::Aborted,
-            _ => return None,
-        })
-    }
-
     pub fn is_running(self) -> bool {
         matches!(self, NodeStatus::Streaming | NodeStatus::RunningTools)
     }
@@ -70,23 +41,6 @@ impl NodeStatus {
 pub enum ForkKind {
     Tail,
     Interior,
-}
-
-impl ForkKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ForkKind::Tail => "tail",
-            ForkKind::Interior => "interior",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<ForkKind> {
-        match s {
-            "tail" => Some(ForkKind::Tail),
-            "interior" => Some(ForkKind::Interior),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -187,32 +141,19 @@ pub struct TurnPayload {
 }
 
 impl TurnPayload {
-    pub fn tool_calls(&self) -> Vec<ToolCall<'_>> {
-        self.message.tool_calls()
-    }
-
-    pub fn text(&self) -> String {
-        self.message.text()
-    }
-
     pub fn fill_missing_results(&mut self) {
-        let missing: Vec<String> = self
-            .tool_calls()
-            .iter()
-            .filter(|c| !self.tool_results.contains_key(c.id))
-            .map(|c| c.id.to_string())
-            .collect();
-        for id in missing {
+        for call in self.message.tool_calls() {
             self.tool_results
-                .insert(id, ToolResult::new(ABORTED_RESULT, true));
+                .entry(call.id.clone())
+                .or_insert_with(|| ToolResult::new(ABORTED_RESULT, true));
         }
     }
 
     pub fn freeze_for_fork(&mut self, call_id: &str) {
         let calls: Vec<(String, bool)> = self
+            .message
             .tool_calls()
-            .iter()
-            .map(|c| (c.id.to_string(), c.name == SUBAGENT_TOOL))
+            .map(|c| (c.id.clone(), c.name == SUBAGENT_TOOL))
             .collect();
         let Some(pos) = calls.iter().position(|(id, _)| id == call_id) else {
             return;
@@ -286,41 +227,40 @@ impl Node {
         }
     }
 
+    pub fn user_mut(&mut self) -> Option<&mut UserPayload> {
+        match &mut self.body {
+            Body::User(u) => Some(u),
+            Body::Turn(_) => None,
+        }
+    }
+
     pub fn is_reset(&self) -> bool {
         self.user().is_some_and(|u| u.reset)
     }
 
     pub fn user_text(&self) -> Option<&str> {
-        match &self.body {
-            Body::User(u) => Some(&u.text),
-            Body::Turn(_) => None,
-        }
+        self.user().map(|u| u.text.as_str())
     }
 
     pub fn user_bash(&self) -> Option<&UserBash> {
-        match &self.body {
-            Body::User(u) => u.bash.as_ref(),
-            Body::Turn(_) => None,
-        }
+        self.user().and_then(|u| u.bash.as_ref())
     }
 
     pub fn user_bash_mut(&mut self) -> Option<&mut UserBash> {
-        match &mut self.body {
-            Body::User(u) => u.bash.as_mut(),
-            Body::Turn(_) => None,
-        }
+        self.user_mut().and_then(|u| u.bash.as_mut())
     }
 
     pub fn search_text(&self) -> String {
         match &self.body {
             Body::User(u) => u.text.clone(),
-            Body::Turn(t) => {
-                let mut parts = vec![t.text()];
-                for call in t.tool_calls() {
-                    parts.push(tool_label(call.name, call.arguments, usize::MAX));
-                }
-                parts.join("\n")
-            }
+            Body::Turn(t) => std::iter::once(t.message.text())
+                .chain(
+                    t.message
+                        .tool_calls()
+                        .map(|c| tool_label(&c.name, &c.arguments, usize::MAX)),
+                )
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 
@@ -331,7 +271,7 @@ impl Node {
                     .bash
                     .iter()
                     .map(|b| ToolSummary {
-                        label: format!("bash {}", one_line(&b.command, 60)),
+                        label: format!("bash {}", one_line(&b.command, ACTIVITY_MAX)),
                         state: match &b.result {
                             Some(r) if r.failed() => ToolState::Error,
                             Some(_) => ToolState::Ok,
@@ -339,17 +279,22 @@ impl Node {
                         },
                     })
                     .collect();
-                (one_line(&u.text, 200), None, None, tools)
+                (one_line(&u.text, ACTIVITY_MAX), None, None, tools)
             }
             Body::Turn(t) => {
-                let text = t.text();
-                let blocks = t.message.blocks();
+                let text = t.message.text();
                 let has_text = !text.trim().is_empty();
+                let thinking = || {
+                    t.message.content.iter().filter_map(|c| match c {
+                        Content::Thinking {
+                            thinking, redacted, ..
+                        } => Some((thinking, *redacted)),
+                        _ => None,
+                    })
+                };
                 let label = if has_text {
-                    one_line(&text, 200)
-                } else if blocks.iter().any(|b| {
-                    matches!(b, Block::Thinking { text, redacted } if *redacted || !text.trim().is_empty())
-                }) {
+                    one_line(&text, ACTIVITY_MAX)
+                } else if thinking().any(|(text, redacted)| redacted || !text.trim().is_empty()) {
                     "(thinking)".to_string()
                 } else {
                     String::new()
@@ -357,21 +302,19 @@ impl Node {
                 let reasoning = if has_text {
                     None
                 } else {
-                    blocks.iter().find_map(|b| match b {
-                        Block::Thinking { text, .. } => text
-                            .lines()
+                    thinking().find_map(|(text, _)| {
+                        text.lines()
                             .map(str::trim)
                             .find(|l| !l.is_empty())
-                            .map(|l| one_line(l, 200)),
-                        _ => None,
+                            .map(|l| one_line(l, ACTIVITY_MAX))
                     })
                 };
                 let tools = t
+                    .message
                     .tool_calls()
-                    .iter()
                     .map(|c| ToolSummary {
-                        label: tool_label(c.name, c.arguments, 60),
-                        state: match t.tool_results.get(c.id) {
+                        label: tool_label(&c.name, &c.arguments, ACTIVITY_MAX),
+                        state: match t.tool_results.get(&c.id) {
                             Some(r) if r.is_error => ToolState::Error,
                             Some(_) => ToolState::Ok,
                             None => ToolState::Pending,
@@ -403,7 +346,7 @@ impl Node {
         let streaming = self.status == NodeStatus::Streaming;
         if let Some(turn) = self.turn_mut() {
             if streaming {
-                turn.message.mark_aborted();
+                turn.message.stop_reason = PiStop::Aborted;
             }
             turn.fill_missing_results();
         }
@@ -427,10 +370,10 @@ pub fn context_used(path: &[Node]) -> u64 {
             return 0;
         }
         if let Some(t) = node.turn()
-            && !matches!(t.message.pi_stop_reason(), Some("aborted" | "error"))
+            && !matches!(t.message.stop_reason, PiStop::Aborted | PiStop::Error)
             && let Some(usage) = t.message.usage()
         {
-            return usage.total;
+            return usage.total_tokens;
         }
     }
     0
@@ -512,29 +455,6 @@ pub enum GenerationState {
     Interrupted,
 }
 
-impl GenerationState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GenerationState::Running => "running",
-            GenerationState::Done => "done",
-            GenerationState::Error => "error",
-            GenerationState::Aborted => "aborted",
-            GenerationState::Interrupted => "interrupted",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<GenerationState> {
-        Some(match s {
-            "running" => GenerationState::Running,
-            "done" => GenerationState::Done,
-            "error" => GenerationState::Error,
-            "aborted" => GenerationState::Aborted,
-            "interrupted" => GenerationState::Interrupted,
-            _ => return None,
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
@@ -546,27 +466,6 @@ pub enum SandboxMode {
 }
 
 impl SandboxMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SandboxMode::Ro => "ro",
-            SandboxMode::Rw => "rw",
-            SandboxMode::RwGit => "rw_git",
-            SandboxMode::Session => "session",
-            SandboxMode::None => "none",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<SandboxMode> {
-        Some(match s {
-            "ro" => SandboxMode::Ro,
-            "rw" => SandboxMode::Rw,
-            "rw_git" => SandboxMode::RwGit,
-            "session" => SandboxMode::Session,
-            "none" => SandboxMode::None,
-            _ => return None,
-        })
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             SandboxMode::Ro => "ro",

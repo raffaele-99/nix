@@ -9,27 +9,29 @@ mod writer;
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use async_trait::async_trait;
+use goal::{Goal, Next};
 use rai_agent::{
-    Agent, Outcome, RunContext, SANDBOX_GONE, ToolEnd, Tools, TurnStore, bash, task::Spawner,
+    Agent, Host, ModelLaunch, Outcome, RunContext, ToolEnd, Tools, TurnEnd, bash, task::Spawner,
 };
-use goal::{Goals, Next};
-use rai_ai::{Bridge, Daybreak, EndpointRow, ModelInfo, Pin, SubagentModel, routable};
-use rai_protocol::{Completion, CostChange, Event, QueueKind, Queued, SandboxInfo, Submitted};
+use rai_ai::{Bridge, Daybreak, EndpointRow, ModelInfo, Pin, Thinking, UsageInfo, routable};
+use rai_protocol::{
+    Completion, CostChange, Event, LaunchParams, QueueKind, Queued, SandboxInfo, Submitted,
+};
 use rai_sandbox::Sandbox;
 use rai_tree::{
-    Body, ForkKind, Generation, GenerationState, Node, NodeId, NodeStatus, SandboxMode, Store, UserBash,
-    UserPayload, new_id, now_ms,
+    Body, ForkKind, Generation, GenerationState, Node, NodeId, NodeStatus, SandboxMode, Store,
+    UserBash, UserPayload, new_id, now_ms,
 };
 use tokio::sync::{Notify, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
-pub use server::serve;
 use pins::Pins;
 use sandboxes::SandboxPool;
+pub use server::serve;
 use subagent::SubagentSpawner;
 use writer::{ReadPool, Writer};
 
@@ -38,10 +40,23 @@ const COST_REFRESH_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_TURNS: usize = 200;
 const SUBAGENT_MAX_TURNS: usize = 50;
 const SUBAGENT_SLOTS: usize = 4;
+const NOT_RUNNING: &str = "Generation is not running";
 const OTHER_SESSION: &str =
     "Earlier turns ran in another session sandbox; their files are not available here";
 
 pub type ConnId = u64;
+
+pub struct RuntimeConfig {
+    pub db_path: PathBuf,
+    pub sandbox_dir: PathBuf,
+    pub pins_path: PathBuf,
+    pub workspace: String,
+    pub system_prompt: String,
+    pub subagent_system_prompt: String,
+    pub tools: Tools,
+    pub default_model: String,
+    pub allowed: Option<Vec<String>>,
+}
 
 struct Running {
     info: Generation,
@@ -50,26 +65,20 @@ struct Running {
     accepting: bool,
 }
 
-impl Running {
-    fn take_queue(&mut self) -> Vec<Queued> {
-        self.queue.drain(..).collect()
+#[derive(Default)]
+struct State {
+    gens: HashMap<String, Running>,
+    goal: Option<Goal>,
+    last_goal: Option<String>,
+    goal_locked: bool,
+}
+
+impl State {
+    fn owns_goal(&self, generation: &str) -> bool {
+        self.goal
+            .as_ref()
+            .is_some_and(|g| g.generation.as_deref() == Some(generation))
     }
-}
-
-struct ModelLaunch {
-    model: ModelInfo,
-    thinking: String,
-    pin: Option<String>,
-    daybreak: Option<Daybreak>,
-}
-
-#[derive(Clone)]
-pub struct LaunchParams {
-    pub sandbox: String,
-    pub model: String,
-    pub thinking: String,
-    pub daybreak: Option<Daybreak>,
-    pub subagent_model: SubagentModel,
 }
 
 struct Launch {
@@ -78,6 +87,42 @@ struct Launch {
     mode: SandboxMode,
     main: ModelLaunch,
     subagent: ModelLaunch,
+}
+
+struct NewGen {
+    parent: Option<NodeId>,
+    text: String,
+    fork_kind: Option<ForkKind>,
+    queue: VecDeque<Queued>,
+    reset: bool,
+}
+
+impl NewGen {
+    fn new(parent: Option<NodeId>, text: String) -> NewGen {
+        NewGen {
+            parent,
+            text,
+            fork_kind: None,
+            queue: VecDeque::new(),
+            reset: false,
+        }
+    }
+}
+
+struct Started {
+    user: Node,
+    generation: Generation,
+    cancel: CancellationToken,
+}
+
+impl Started {
+    fn submitted(&self, notice: Option<String>) -> Submitted {
+        Submitted {
+            user: self.user.clone(),
+            generation: self.generation.clone(),
+            notice,
+        }
+    }
 }
 
 struct Inner {
@@ -94,10 +139,9 @@ struct Inner {
     writer: Writer,
     readers: Arc<ReadPool>,
     events: broadcast::Sender<Event>,
-    gens: Mutex<HashMap<String, Running>>,
+    state: Mutex<State>,
     sandboxes: Arc<SandboxPool>,
     pins: Mutex<Pins>,
-    goals: Mutex<Goals>,
     finished: Notify,
 }
 
@@ -107,18 +151,18 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn start(
-        db_path: PathBuf,
-        sandbox_dir: PathBuf,
-        workspace: String,
-        system_prompt: String,
-        subagent_system_prompt: String,
-        tools: Tools,
-        bridge: Bridge,
-        default_model: String,
-        allowed: Option<Vec<String>>,
-        pins_path: PathBuf,
-    ) -> Result<Runtime, String> {
+    pub fn start(config: RuntimeConfig, bridge: Bridge) -> Result<Runtime, String> {
+        let RuntimeConfig {
+            db_path,
+            sandbox_dir,
+            pins_path,
+            workspace,
+            system_prompt,
+            subagent_system_prompt,
+            tools,
+            default_model,
+            allowed,
+        } = config;
         let store = Store::open(&db_path)?;
         let recovered = store.recover()?;
         if !recovered.is_empty() {
@@ -126,31 +170,29 @@ impl Runtime {
         }
 
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let (writer, _thread) = Writer::spawn(store, events.clone());
+        let writer = Writer::spawn(store, events.clone());
         let sandboxes = SandboxPool::new(sandbox_dir, events.clone(), tools.bash);
         tokio::spawn(sandboxes.clone().run());
 
-        let subagent_tools = Tools {
-            task: false,
-            ..tools.clone()
-        };
-        let forked_tools = tools.clone();
-        Ok(Runtime {
+        let runtime = Runtime {
             inner: Arc::new(Inner {
                 workspace,
                 system_prompt,
                 subagent_system_prompt,
-                agent: Agent {
-                    max_turns: MAX_TURNS,
-                    tools,
-                },
                 subagent: Agent {
                     max_turns: SUBAGENT_MAX_TURNS,
-                    tools: subagent_tools,
+                    tools: Tools {
+                        task: false,
+                        ..tools.clone()
+                    },
                 },
                 forked: Agent {
                     max_turns: SUBAGENT_MAX_TURNS,
-                    tools: forked_tools,
+                    tools: tools.clone(),
+                },
+                agent: Agent {
+                    max_turns: MAX_TURNS,
+                    tools,
                 },
                 subagent_slots: Arc::new(Semaphore::new(SUBAGENT_SLOTS)),
                 bridge,
@@ -159,17 +201,37 @@ impl Runtime {
                 writer,
                 readers: Arc::new(ReadPool::new(db_path)),
                 events,
-                gens: Mutex::new(HashMap::new()),
+                state: Mutex::default(),
                 sandboxes,
                 pins: Mutex::new(Pins::load(pins_path)),
-                goals: Mutex::new(Goals::default()),
                 finished: Notify::new(),
             }),
-        })
+        };
+        tokio::spawn(watch_models(Arc::downgrade(&runtime.inner)));
+        Ok(runtime)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap()
     }
 
     pub fn workspace(&self) -> &str {
         &self.inner.workspace
+    }
+
+    fn notify_models(&self, previous: &mut Vec<ModelInfo>) {
+        let models = self.models();
+        if models == *previous {
+            return;
+        }
+        if !models.iter().any(|m| m.key() == self.inner.default_model) {
+            eprintln!(
+                "default model '{}' is no longer available after model refresh",
+                self.inner.default_model
+            );
+        }
+        *previous = models.clone();
+        let _ = self.inner.events.send(Event::ModelsChanged { models });
     }
 
     pub fn models(&self) -> Vec<ModelInfo> {
@@ -195,6 +257,10 @@ impl Runtime {
 
     pub async fn endpoints(&self, model: &str) -> Result<Vec<EndpointRow>, String> {
         self.inner.bridge.endpoints(model).await
+    }
+
+    pub async fn usage(&self, model: &str) -> Option<UsageInfo> {
+        self.inner.bridge.usage(model).await.ok().flatten()
     }
 
     pub fn pin(&self, model: String, pin: Pin) -> Result<(), String> {
@@ -245,20 +311,12 @@ impl Runtime {
     }
 
     pub fn active_generations(&self) -> Vec<Generation> {
-        self.inner
-            .gens
-            .lock()
-            .unwrap()
-            .values()
-            .map(|g| g.info.clone())
-            .collect()
+        self.state().gens.values().map(|g| g.info.clone()).collect()
     }
 
     pub fn queues(&self) -> HashMap<String, Vec<Queued>> {
-        self.inner
+        self.state()
             .gens
-            .lock()
-            .unwrap()
             .iter()
             .filter(|(_, r)| !r.queue.is_empty())
             .map(|(id, r)| (id.clone(), r.queue.iter().cloned().collect()))
@@ -266,8 +324,9 @@ impl Runtime {
     }
 
     pub fn running(&self) -> usize {
-        let waiting = self.inner.goals.lock().unwrap().waiting() as usize;
-        self.inner.gens.lock().unwrap().len() + waiting
+        let state = self.state();
+        let waiting = state.goal.as_ref().is_some_and(|g| g.generation.is_none());
+        state.gens.len() + waiting as usize
     }
 
     pub async fn generation_finished(&self) {
@@ -284,12 +343,12 @@ impl Runtime {
             .map_err(|e| format!("read task failed: {e}"))?
     }
 
-    pub async fn attach(
+    pub fn attach(
         &self,
         conn: ConnId,
         session: Option<String>,
     ) -> Result<Vec<SandboxInfo>, String> {
-        self.inner.sandboxes.attach(conn, session).await
+        self.inner.sandboxes.attach(conn, session)
     }
 
     pub fn session_of(&self, conn: ConnId) -> Option<String> {
@@ -328,7 +387,7 @@ impl Runtime {
             .await?;
 
         if let Some(generation) = generation
-            && let Some(g) = self.inner.gens.lock().unwrap().get_mut(&generation)
+            && let Some(g) = self.state().gens.get_mut(&generation)
         {
             g.info.leaf_node_id = node.id.clone();
         }
@@ -367,39 +426,32 @@ impl Runtime {
         reset: bool,
     ) -> Result<Submitted, String> {
         let launch = self.launch(conn, &params)?;
-        let notice = if launch.mode == SandboxMode::Session {
-            self.other_session(parent.clone(), &launch.sandbox_id).await
-        } else {
-            None
+        let notice = match launch.mode {
+            SandboxMode::Session => self.other_session(parent.clone(), &launch.sandbox_id).await,
+            _ => None,
         };
         self.cancel_goal_for_parent(parent.as_ref());
-        let (user, generation, cancel) = self
-            .start_generation(parent, text, None, &launch, VecDeque::new(), reset)
-            .await?;
-        tokio::spawn(
-            self.clone()
-                .run_generation(generation.clone(), user.clone(), launch, cancel),
-        );
+        let request = NewGen {
+            reset,
+            ..NewGen::new(parent, text)
+        };
+        let started = self.start_generation(request, &launch).await?;
+        let submitted = started.submitted(notice);
+        self.spawn_generation(started, launch);
+        Ok(submitted)
+    }
 
-        Ok(Submitted {
-            user,
-            generation,
-            notice,
-        })
+    fn spawn_generation(&self, started: Started, launch: Launch) {
+        tokio::spawn(self.clone().run_generation(started, launch));
     }
 
     fn launch(&self, conn: ConnId, params: &LaunchParams) -> Result<Launch, String> {
-        let main = self.resolve_model(&params.model, &params.thinking, params.daybreak, "")?;
+        let main = self.resolve_model(&params.model, params.thinking, params.daybreak, "")?;
         let subagent = match params.subagent_model.key() {
             Some(key) if self.inner.agent.tools.task => {
-                self.resolve_model(key, &params.thinking, params.daybreak, " (subagent model)")?
+                self.resolve_model(key, params.thinking, params.daybreak, " (subagent model)")?
             }
-            _ => ModelLaunch {
-                model: main.model.clone(),
-                thinking: main.thinking.clone(),
-                pin: main.pin.clone(),
-                daybreak: main.daybreak,
-            },
+            _ => main.clone(),
         };
         let (sandbox, mode) = self.inner.sandboxes.get(conn, &params.sandbox)?;
         Ok(Launch {
@@ -414,7 +466,7 @@ impl Runtime {
     fn resolve_model(
         &self,
         key: &str,
-        thinking: &str,
+        thinking: Thinking,
         daybreak: Option<Daybreak>,
         role: &str,
     ) -> Result<ModelLaunch, String> {
@@ -427,8 +479,18 @@ impl Runtime {
         let thinking = model.clamp_thinking(thinking);
         let daybreak = daybreak.filter(|_| model.supports_daybreak());
         let key = model.key();
-        let pin = self.inner.pins.lock().unwrap().get(&key).map(|p| p.tag.clone());
-        if routable(&model) && pin.is_none() {
+        let routed = routable(&model);
+        let pin = routed
+            .then(|| {
+                self.inner
+                    .pins
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map(|p| p.tag.clone())
+            })
+            .flatten();
+        if routed && pin.is_none() {
             return Err(format!(
                 "No OpenRouter provider pinned for {key}{role}. Run /or-model to pin one."
             ));
@@ -441,25 +503,18 @@ impl Runtime {
         })
     }
 
-    async fn start_generation(
-        &self,
-        parent: Option<NodeId>,
-        text: String,
-        fork_kind: Option<ForkKind>,
-        launch: &Launch,
-        queue: VecDeque<Queued>,
-        reset: bool,
-    ) -> Result<(Node, Generation, CancellationToken), String> {
+    async fn start_generation(&self, request: NewGen, launch: &Launch) -> Result<Started, String> {
+        let NewGen {
+            parent,
+            text,
+            fork_kind,
+            queue,
+            reset,
+        } = request;
         let bash = UserBash::parse(&text);
-        let status = if bash.is_some() {
-            NodeStatus::RunningTools
-        } else {
-            NodeStatus::Complete
-        };
-        let generation_model = if bash.is_some() {
-            bash::NAME.to_string()
-        } else {
-            launch.main.model.key()
+        let (status, generation_model) = match bash {
+            Some(_) => (NodeStatus::RunningTools, bash::NAME.to_string()),
+            None => (NodeStatus::Complete, launch.main.model.key()),
         };
 
         let id = new_id();
@@ -494,46 +549,54 @@ impl Runtime {
         };
 
         let cancel = CancellationToken::new();
-        let queued: Vec<Queued> = queue.iter().cloned().collect();
-        self.inner.gens.lock().unwrap().insert(
-            generation.id.clone(),
-            Running {
-                info: generation.clone(),
-                cancel: cancel.clone(),
-                queue,
-                accepting: true,
-            },
-        );
-        let started = generation.clone();
+        {
+            let mut state = self.state();
+            let running = state
+                .gens
+                .entry(generation.id.clone())
+                .insert_entry(Running {
+                    info: generation.clone(),
+                    cancel: cancel.clone(),
+                    queue,
+                    accepting: true,
+                });
+            if !running.get().queue.is_empty() {
+                self.publish_queue(&generation.id, running.get());
+            }
+        }
+        let inserted = generation.clone();
         let result = self
             .inner
             .writer
             .run(move |s| {
-                s.insert_generation(&started)?;
-                Ok(((), vec![Event::GenerationStarted(started)]))
+                s.insert_generation(&inserted)?;
+                Ok(((), vec![Event::GenerationStarted(inserted)]))
             })
             .await;
         if let Err(e) = result {
-            self.inner.gens.lock().unwrap().remove(&generation.id);
+            self.state().gens.remove(&generation.id);
             self.inner.finished.notify_one();
             return Err(e);
         }
-        if !queued.is_empty() {
-            let _ = self.inner.events.send(Event::QueueChanged {
-                generation: generation.id.clone(),
-                queue: queued,
-            });
-        }
 
-        Ok((user, generation, cancel))
+        Ok(Started {
+            user,
+            generation,
+            cancel,
+        })
+    }
+
+    fn publish_queue(&self, generation: &str, running: &Running) {
+        let _ = self.inner.events.send(Event::QueueChanged {
+            generation: generation.to_string(),
+            queue: running.queue.iter().cloned().collect(),
+        });
     }
 
     pub fn abort(&self, generation: &str) -> Result<Vec<Queued>, String> {
-        self.cancel_goal_for_generation(generation);
-        let mut gens = self.inner.gens.lock().unwrap();
-        let Some(running) = gens.get_mut(generation) else {
-            return Err("Generation is not running".to_string());
-        };
+        let mut state = self.state();
+        self.cancel_goal_locked(&mut state, generation);
+        let running = state.gens.get_mut(generation).ok_or(NOT_RUNNING)?;
         running.cancel.cancel();
         running.accepting = false;
         Ok(self.drain_queue(generation, running))
@@ -546,56 +609,44 @@ impl Runtime {
         if UserBash::parse(&text).is_some() {
             return Err("Shell commands cannot be queued".to_string());
         }
-        if !self.inner.gens.lock().unwrap().get(generation).is_some_and(|r| r.accepting) {
-            return Err("Generation is not running".to_string());
+        let mut state = self.state();
+        if !state.gens.get(generation).is_some_and(|r| r.accepting) {
+            return Err(NOT_RUNNING.to_string());
         }
-        self.cancel_goal_for_generation(generation);
-        let mut gens = self.inner.gens.lock().unwrap();
-        let Some(running) = gens.get_mut(generation).filter(|r| r.accepting) else {
-            return Err("Generation is not running".to_string());
-        };
+        self.cancel_goal_locked(&mut state, generation);
+        let running = state.gens.get_mut(generation).ok_or(NOT_RUNNING)?;
         running.queue.push_back(Queued { kind, text });
-        let _ = self.inner.events.send(Event::QueueChanged {
-            generation: generation.to_string(),
-            queue: running.queue.iter().cloned().collect(),
-        });
+        self.publish_queue(generation, running);
         Ok(())
     }
 
     pub fn dequeue(&self, generation: &str) -> Result<Vec<Queued>, String> {
-        let mut gens = self.inner.gens.lock().unwrap();
-        let Some(running) = gens.get_mut(generation) else {
-            return Err("Generation is not running".to_string());
-        };
+        let mut state = self.state();
+        let running = state.gens.get_mut(generation).ok_or(NOT_RUNNING)?;
         Ok(self.drain_queue(generation, running))
     }
 
     fn drain_queue(&self, generation: &str, running: &mut Running) -> Vec<Queued> {
-        let queue = running.take_queue();
+        let queue: Vec<Queued> = running.queue.drain(..).collect();
         if !queue.is_empty() {
-            let _ = self.inner.events.send(Event::QueueChanged {
-                generation: generation.to_string(),
-                queue: vec![],
-            });
+            self.publish_queue(generation, running);
         }
         queue
     }
 
     fn steer_pending(&self, generation: &str) -> bool {
-        self.inner
+        self.state()
             .gens
-            .lock()
-            .unwrap()
             .get(generation)
             .is_some_and(|r| r.queue.iter().any(|q| q.kind == QueueKind::Steer))
     }
 
     fn take_next(&self, generation: &str, outcome: &Outcome) -> Option<(Queued, VecDeque<Queued>)> {
-        let mut gens = self.inner.gens.lock().unwrap();
-        let running = gens.get_mut(generation)?;
+        let mut state = self.state();
+        let running = state.gens.get_mut(generation)?;
         running.accepting = false;
         let mut queue = std::mem::take(&mut running.queue);
-        if !matches!(outcome, Outcome::Done | Outcome::Steered) {
+        if *outcome != Outcome::Done {
             return None;
         }
         let pos = queue
@@ -615,14 +666,11 @@ impl Runtime {
         let Some(command) = user.user_bash().map(|b| b.command.clone()) else {
             return Outcome::Error("Not a bash command".to_string());
         };
-        let (result, end) = bash::run_user(sandbox, &command, cancel).await;
+        let (result, end) = bash::exec(sandbox, &command, None, cancel).await;
         let (status, outcome) = match end {
             ToolEnd::Done => (NodeStatus::Complete, Outcome::Done),
             ToolEnd::Aborted => (NodeStatus::Aborted, Outcome::Aborted),
-            ToolEnd::SandboxGone => (
-                NodeStatus::Error,
-                Outcome::Error(SANDBOX_GONE.to_string()),
-            ),
+            ToolEnd::SandboxGone => (NodeStatus::Error, Outcome::SandboxGone),
         };
         user.status = status;
         if let Some(bash) = user.user_bash_mut() {
@@ -634,143 +682,113 @@ impl Runtime {
         }
     }
 
-    async fn run_generation(
-        self,
-        mut generation: Generation,
-        mut user: Node,
-        mut launch: Launch,
-        mut cancel: CancellationToken,
-    ) {
+    async fn run_once(&self, started: Started, launch: &Launch) -> (Generation, Outcome) {
+        let Started {
+            user,
+            mut generation,
+            cancel,
+        } = started;
+        if user.user_bash().is_some() {
+            let outcome = self.run_bash(user, launch.sandbox.as_ref(), &cancel).await;
+            return (generation, outcome);
+        }
+        let host = LocalStore {
+            rt: self,
+            generation: Some(&generation.id),
+            window: launch.main.model.context_window,
+            spawner: self
+                .inner
+                .agent
+                .tools
+                .task
+                .then_some(SubagentSpawner { rt: self, launch }),
+        };
+        let ctx = RunContext {
+            host: &host,
+            sandbox: &*launch.sandbox,
+            bridge: &self.inner.bridge,
+            model: &launch.main,
+            system_prompt: &self.inner.system_prompt,
+            cancel: &cancel,
+        };
+        let end = self.inner.agent.run(ctx, &generation.root_user_id).await;
+        generation.leaf_node_id = end.leaf;
+        (generation, end.outcome)
+    }
+
+    async fn run_generation(self, mut started: Started, mut launch: Launch) {
         loop {
-            let outcome = if user.user_bash().is_some() {
-                self.run_bash(user, launch.sandbox.as_ref(), &cancel).await
-            } else {
-                let store = LocalStore {
-                    rt: self.clone(),
-                    generation: Some(generation.id.clone()),
-                    leaf: Mutex::new(generation.leaf_node_id.clone()),
-                };
-                let id = generation.id.clone();
-                let steer_pending = || self.steer_pending(&id);
-                let window = launch.main.model.context_window;
-                let turn_end = |node: &Node| self.goal_turn_end(&id, node, window);
-                let goal_complete = || self.goal_complete(&id);
-                let spawner = SubagentSpawner {
-                    rt: &self,
-                    launch: &launch,
-                };
-                let main = &launch.main;
-                let outcome = self
-                    .inner
-                    .agent
-                    .run(
-                        RunContext {
-                            store: &store,
-                            sandbox: &*launch.sandbox,
-                            bridge: &self.inner.bridge,
-                            model: &main.model,
-                            thinking: &main.thinking,
-                            system_prompt: &self.inner.system_prompt,
-                            pin: main.pin.as_deref(),
-                            daybreak: main.daybreak,
-                            cancel: &cancel,
-                            steer_pending: &steer_pending,
-                            turn_end: &turn_end,
-                            goal: &|| self.goal_owns(&id),
-                            goal_complete: &goal_complete,
-                            spawner: self.inner.agent.tools.task.then_some(&spawner as &dyn Spawner),
-                        },
-                        &generation.root_user_id,
-                    )
-                    .await;
-                generation.leaf_node_id = store.leaf.into_inner().unwrap();
-                outcome
+            let (generation, outcome) = self.run_once(started, &launch).await;
+            match self.advance(generation, outcome, launch).await {
+                Some((next, next_launch)) => {
+                    started = next;
+                    launch = next_launch;
+                }
+                None => return,
+            }
+        }
+    }
+
+    async fn advance(
+        &self,
+        mut generation: Generation,
+        outcome: Outcome,
+        launch: Launch,
+    ) -> Option<(Started, Launch)> {
+        let next = self.take_next(&generation.id, &outcome);
+        generation.finished_at = Some(now_ms());
+        (generation.state, generation.error) = match &outcome {
+            Outcome::Done => (GenerationState::Done, None),
+            Outcome::Aborted => (GenerationState::Aborted, None),
+            other => (GenerationState::Error, other.error()),
+        };
+        let leaf = generation.leaf_node_id.clone();
+
+        if let Some((queued, queue)) = next {
+            let request = NewGen {
+                fork_kind: Some(ForkKind::Tail),
+                queue,
+                ..NewGen::new(Some(leaf), queued.text)
             };
-            let next = self.take_next(&generation.id, &outcome);
-
-            generation.finished_at = Some(now_ms());
-            match &outcome {
-                Outcome::Done | Outcome::Steered => {
-                    generation.state = GenerationState::Done
+            let chained = match self.start_generation(request, &launch).await {
+                Ok(started) => {
+                    self.goal_follow(&generation.id, &started.generation.id);
+                    Some((started, launch))
                 }
-                Outcome::Aborted => generation.state = GenerationState::Aborted,
-                Outcome::TurnLimit => {
+                Err(e) => {
                     generation.state = GenerationState::Error;
-                    generation.error = Some(format!(
-                        "Turn limit of {} reached",
-                        self.inner.agent.max_turns
-                    ));
+                    generation.error = Some(format!("Failed to send queued message: {e}"));
+                    self.cancel_goal_for_generation(&generation.id);
+                    None
                 }
-                Outcome::Error(e) => {
-                    generation.state = GenerationState::Error;
-                    generation.error = Some(e.clone());
-                }
-            }
+            };
+            self.finish_generation(generation).await;
+            return chained;
+        }
 
-            let mut chained = None;
-            let mut retry = None;
-            if let Some((queued, rest)) = next {
-                let parent = Some(generation.leaf_node_id.clone());
-                match self
-                    .start_generation(parent, queued.text, Some(ForkKind::Tail), &launch, rest, false)
-                    .await
-                {
-                    Ok(started) => {
-                        self.goal_follow(&generation.id, &started.1.id);
-                        chained = Some((started, None));
-                    }
-                    Err(e) => {
-                        generation.state = GenerationState::Error;
-                        generation.error = Some(format!("Failed to send queued message: {e}"));
-                        self.cancel_goal_for_generation(&generation.id);
-                    }
-                }
-            } else {
-                match self.goal_next(&generation, &outcome, launch.mode) {
-                    Next::Stop => {}
-                    Next::Lap => {
-                        if let Some(s) = self.goal_begin(generation.leaf_node_id.clone(), None).await {
-                            chained = Some(((s.user, s.generation, s.cancel), Some(s.launch)));
-                        }
-                    }
-                    Next::Retry { error, sandbox } => retry = Some((error, sandbox)),
-                }
+        match self.goal_next(&generation, &outcome, launch.mode) {
+            Next::Stop => {
+                self.finish_generation(generation).await;
+                None
             }
-
-            match chained {
-                Some(((next_user, next_generation, next_cancel), next_launch)) => {
-                    self.finish_generation(generation).await;
-                    user = next_user;
-                    generation = next_generation;
-                    cancel = next_cancel;
-                    if let Some(next_launch) = next_launch {
-                        launch = next_launch;
-                    }
+            Next::Lap => {
+                let next = self.goal_begin(leaf, None).await;
+                self.finish_generation(generation).await;
+                next
+            }
+            Next::Retry { error, sandbox } => {
+                drop(launch);
+                self.finish_generation(generation).await;
+                if !self.goal_wait(sandbox).await {
+                    return None;
                 }
-                None => {
-                    let leaf = generation.leaf_node_id.clone();
-                    drop(launch);
-                    self.finish_generation(generation).await;
-                    let Some((error, sandbox)) = retry else {
-                        return;
-                    };
-                    if !self.goal_wait(sandbox).await {
-                        return;
-                    }
-                    let Some(s) = self.goal_begin(leaf, Some(error)).await else {
-                        return;
-                    };
-                    user = s.user;
-                    generation = s.generation;
-                    cancel = s.cancel;
-                    launch = s.launch;
-                }
+                self.goal_begin(leaf, Some(error)).await
             }
         }
     }
 
     async fn finish_generation(&self, generation: Generation) {
-        self.inner.gens.lock().unwrap().remove(&generation.id);
+        self.state().gens.remove(&generation.id);
         let id = generation.id.clone();
         let result = self
             .inner
@@ -787,24 +805,23 @@ impl Runtime {
     }
 }
 
-struct LocalStore {
-    rt: Runtime,
-    generation: Option<String>,
-    leaf: Mutex<NodeId>,
+struct LocalStore<'a> {
+    rt: &'a Runtime,
+    generation: Option<&'a str>,
+    window: u64,
+    spawner: Option<SubagentSpawner<'a>>,
 }
 
 #[async_trait]
-impl TurnStore for LocalStore {
+impl Host for LocalStore<'_> {
     async fn path(&self, leaf: &str) -> Result<Vec<Node>, String> {
         let leaf = leaf.to_string();
         self.rt.read(move |s| s.context_path(&leaf)).await
     }
 
     async fn insert_turn(&self, node: &Node) -> Result<(), String> {
-        self.rt
-            .insert_node(node.clone(), self.generation.clone())
-            .await?;
-        *self.leaf.lock().unwrap() = node.id.clone();
+        let generation = self.generation.map(str::to_string);
+        self.rt.insert_node(node.clone(), generation).await?;
         Ok(())
     }
 
@@ -814,5 +831,48 @@ impl TurnStore for LocalStore {
 
     fn publish_turn(&self, node: &Node) {
         let _ = self.rt.inner.events.send(Event::NodeUpdated(node.clone()));
+    }
+
+    fn steer_pending(&self) -> bool {
+        self.generation.is_some_and(|g| self.rt.steer_pending(g))
+    }
+
+    fn turn_end(&self, node: &Node) -> TurnEnd {
+        match self.generation {
+            Some(g) => self.rt.goal_turn_end(g, node, self.window),
+            None => TurnEnd::Continue,
+        }
+    }
+
+    fn goal_active(&self) -> bool {
+        self.generation
+            .is_some_and(|g| self.rt.state().owns_goal(g))
+    }
+
+    fn goal_complete(&self) -> Result<(), &'static str> {
+        match self.generation {
+            Some(g) => self.rt.goal_complete(g),
+            None => Err("No active goal for this generation."),
+        }
+    }
+
+    fn spawner(&self) -> Option<&dyn Spawner> {
+        self.spawner.as_ref().map(|s| s as &dyn Spawner)
+    }
+}
+async fn watch_models(inner: std::sync::Weak<Inner>) {
+    let (mut models, mut previous) = {
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let runtime = Runtime { inner };
+        (runtime.inner.bridge.subscribe_models(), runtime.models())
+    };
+    models.mark_unchanged();
+    while models.changed().await.is_ok() {
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        Runtime { inner }.notify_models(&mut previous);
     }
 }

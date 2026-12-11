@@ -7,7 +7,6 @@
 | Key | Action |
 |---|---|
 | `Ctrl+C` | Abort the current generation |
-| `Ctrl+D` | Exit rai |
 | `Ctrl+O` | Toggle expanded tool output |
 | `Ctrl+T` | Show/hide thinking blocks |
 | `Ctrl+X` | Yank the last message |
@@ -46,6 +45,7 @@ Normal mode is vi-style:
 | Key | Action |
 |---|---|
 | `Left` / `Right` | Previous / next node |
+| `0` / `^` / `$` | First / last sibling node |
 | `Down` / `Up` | Child / parent |
 | `gg` / `G` | Top / bottom |
 | `Enter` | Open selected node |

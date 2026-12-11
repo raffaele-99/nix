@@ -1,60 +1,52 @@
 use std::{
-    env,
-    fs::{self, File},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{net::UnixStream, process::CommandExt},
-    },
+    fs::{self, File, TryLockError},
+    os::unix::net::UnixStream,
     path::PathBuf,
     process::{Command, Stdio},
-    thread::sleep,
     time::{Duration, Instant},
 };
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tempfile::tempdir;
 
 use crate::{
-    client::hold_connection,
-    config::{self, SandboxConfig},
-    flags::Mode,
+    agent_config::AgentConfig,
+    config::SandboxConfig,
+    env_var,
+    flags::Shared,
+    process,
     project_config::{self, Project},
-    prompt::{subagent_system_prompt, system_prompt},
+    prompt::{Role, system_prompt},
     sandbox, signals,
-    workspace::{self, Profile, Workspace},
+    socket::hold_connection,
+    workspace::Workspace,
 };
 
 pub const SUBCOMMAND: &str = "__serve";
 const PLAN_ENV: &str = "RAI_SUPERVISOR_PLAN";
-const LOCK_FD: i32 = 3;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(30);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SupervisorPlan {
-    workspace: String,
-    dir: PathBuf,
-    cwd: Option<PathBuf>,
-    profile: Profile,
+struct Plan<W, S> {
+    workspace: W,
     user_config: PathBuf,
-    sandbox: SandboxConfig,
+    sandbox: S,
 }
 
-struct Shared {
-    mode: Mode,
+struct SharedSandbox {
+    mode: Shared,
     child: Option<sandbox::Running>,
     started: Instant,
     delay: Duration,
     next: Instant,
 }
 
-impl Shared {
-    fn new(mode: Mode) -> Shared {
-        Shared {
+impl SharedSandbox {
+    fn new(mode: Shared) -> SharedSandbox {
+        SharedSandbox {
             mode,
             child: None,
             started: Instant::now(),
@@ -64,7 +56,7 @@ impl Shared {
     }
 
     fn id(&self) -> &'static str {
-        self.mode.shared_id()
+        self.mode.id()
     }
 
     fn tick(&mut self, workspace: &Workspace, config: &SandboxConfig) {
@@ -89,10 +81,10 @@ impl Shared {
         }
 
         self.started = Instant::now();
-        match sandbox::spawn(workspace, self.id(), self.mode, config) {
+        match sandbox::spawn(workspace, self.id(), Some(self.mode), config) {
             Ok(sandbox) => self.child = Some(sandbox),
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("{e:#}");
                 self.delay = (self.delay * 2).min(RESTART_MAX);
                 self.next = Instant::now() + self.delay;
             }
@@ -109,212 +101,118 @@ impl Shared {
 
 pub fn spawn(
     workspace: &Workspace,
-    server_lock: File,
     project: &Project,
     sandbox: &SandboxConfig,
-) -> Result<UnixStream, String> {
-    let user_config = config::path()?;
+) -> Result<UnixStream> {
+    let user_config = workspace.user_config()?;
 
-    let snapshot = workspace.project_config_snapshot();
-    fs::write(&snapshot, project_config::snapshot(project))
-        .map_err(|e| format!("Failed to write {}: {e}", snapshot.display()))?;
+    project_config::save_snapshot(&workspace.project_config_snapshot(), project)?;
 
     let socket = workspace.socket();
     let _ = fs::remove_file(&socket);
 
-    let plan = serde_json::to_string(&SupervisorPlan {
-        workspace: workspace.name.clone(),
-        dir: workspace.dir.clone(),
-        cwd: workspace.cwd.clone(),
-        profile: workspace.profile,
-        user_config,
-        sandbox: sandbox.clone(),
-    })
-    .expect("Failed to serialize supervisor plan");
-
     let log_path = workspace.log_file();
     let log = File::create(&log_path)
-        .map_err(|e| format!("Failed to create {}: {e}", log_path.display()))?;
-    let log_err = log
-        .try_clone()
-        .map_err(|e| format!("Failed to clone log handle: {e}"))?;
+        .with_context(|| format!("Failed to create {}", log_path.display()))?;
+    let log_err = log.try_clone().context("Failed to clone log handle")?;
 
-    let exe = env::current_exe().map_err(|e| format!("Failed to find own executable: {e}"))?;
-    let fd = server_lock.as_raw_fd();
+    let mut child = process::spawn_detached(
+        SUBCOMMAND,
+        PLAN_ENV,
+        &Plan {
+            workspace,
+            user_config,
+            sandbox,
+        },
+        log,
+        log_err,
+    )
+    .context("Failed to start rai server")?;
 
-    let mut cmd = Command::new(exe);
-    cmd.arg(SUBCOMMAND)
-        .env(PLAN_ENV, plan)
-        .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(log_err);
-
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let res = if fd == LOCK_FD {
-                libc::fcntl(fd, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(fd, LOCK_FD)
-            };
-            if res == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start rai server: {e}"))?;
-    drop(server_lock);
-
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| format!("Failed to poll rai server: {e}"))?
-        {
-            return Err(format!(
-                "rai server exited during startup ({status}), see {}",
-                log_path.display()
-            ));
-        }
-
-        if let Some(hold) = hold_connection(&socket) {
-            return Ok(hold);
-        }
-
-        if Instant::now() > deadline {
-            return Err(format!(
-                "Timed out waiting for the rai server, see {}",
-                log_path.display()
-            ));
-        }
-
-        sleep(Duration::from_millis(50));
-    }
+    process::wait_until(&mut child, "rai server", &log_path, || {
+        hold_connection(&socket)
+    })
 }
 
-pub fn run() -> Result<(), String> {
-    let lock = unsafe { File::from_raw_fd(LOCK_FD) };
-    unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+pub fn run() -> Result<()> {
+    let raw = env_var(PLAN_ENV)?;
+    let Plan {
+        workspace,
+        user_config,
+        sandbox,
+    }: Plan<Workspace, SandboxConfig> =
+        serde_json::from_str(&raw).context("Invalid supervisor plan")?;
 
-    let plan: SupervisorPlan = serde_json::from_str(
-        &env::var(PLAN_ENV).map_err(|_| format!("{PLAN_ENV} is not set"))?,
-    )
-    .map_err(|e| format!("Invalid supervisor plan: {e}"))?;
+    let lock = workspace.server_lock()?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => bail!("rai server is already running"),
+        Err(TryLockError::Error(e)) => return Err(e).context("Failed to take the server lock"),
+    }
 
     signals::install();
 
-    let workspace = Workspace {
-        name: plan.workspace,
-        dir: plan.dir,
-        cwd: plan.cwd,
-        profile: plan.profile,
-    };
-
     let project = project_config::load_snapshot(&workspace.project_config_snapshot())?;
-    let models = project
-        .config
-        .as_ref()
-        .and_then(|c| c.models_list.as_ref())
-        .map(|list| list.to_vec());
-
-    let agent = env::var("SPRRW_RAI_AGENT").map_err(|_| "SPRRW_RAI_AGENT is not set")?;
-    let pi_bridge =
-        env::var("SPRRW_RAI_PI_BRIDGE").map_err(|_| "SPRRW_RAI_PI_BRIDGE is not set")?;
-    let pins = workspace::pins_file()?;
     let bx = match workspace.profile.web_search() {
-        true => Some(env::var("SPRRW_RAI_BX").map_err(|_| "SPRRW_RAI_BX is not set")?),
+        true => Some(env_var("SPRRW_RAI_BX")?),
         false => None,
     };
+    let pins_path = workspace.state_file("openrouter-pins.json")?;
+    let usage_path = workspace.state_file("usage.json")?;
 
-    let config_dir = tempdir().map_err(|e| format!("Failed to create config dir: {e}"))?;
-    let config_path = config_dir.path().join("config.json");
-    let config = json!({
-        "role": "server",
-        "workspace": workspace.name.clone(),
-        "system_prompt": system_prompt(
-            workspace.profile,
-            workspace.cwd.is_some(),
+    let (_config_dir, config_path) = AgentConfig::Server {
+        workspace: &workspace.name,
+        system_prompt: system_prompt(&workspace, Role::Main, project.agents_md.as_deref()),
+        subagent_system_prompt: system_prompt(
+            &workspace,
+            Role::Subagent,
             project.agents_md.as_deref(),
         ),
-        "subagent_system_prompt": subagent_system_prompt(
-            workspace.profile,
-            workspace.cwd.is_some(),
-            project.agents_md.as_deref(),
-        ),
-        "pi_bridge": pi_bridge.clone(),
-        "bash": workspace.profile.sandboxed(),
-        "web_search": bx.clone(),
-        "subagents": workspace.profile.subagents(),
-        "models": models,
-        "db_path": workspace.db_dir().join("rai.db"),
-        "sandbox_dir": workspace.sandboxes_dir(),
-        "pins_path": pins.clone(),
-        "socket_path": workspace.socket(),
-        "user_config_path": plan.user_config.clone(),
-    });
-    fs::write(&config_path, config.to_string())
-        .map_err(|e| format!("Failed to write server config: {e}"))?;
+        pi_bridge: env_var("SPRRW_RAI_PI_BRIDGE")?,
+        bash: workspace.profile.sandboxed(),
+        web_search: bx,
+        subagents: workspace.profile.subagents(),
+        models: project
+            .config
+            .as_ref()
+            .and_then(|c| c.models_list.as_deref()),
+        db_path: workspace.db_dir().join("rai.db"),
+        sandbox_dir: workspace.sandboxes_dir(),
+        pins_path,
+        socket_path: workspace.socket(),
+        user_config_path: user_config,
+    }
+    .write()?;
 
-    let mut cmd = Command::new(agent);
-    cmd.env("RAI_CONFIG_PATH", &config_path)
+    let mut shared: Vec<SharedSandbox> = match workspace.cwd {
+        Some(_) => Shared::ALL.into_iter().map(SharedSandbox::new).collect(),
+        None => vec![],
+    };
+    for s in &mut shared {
+        s.tick(&workspace, &sandbox);
+    }
+
+    let result = Command::new(env_var("SPRRW_RAI_AGENT")?)
+        .env("RAI_CONFIG_PATH", &config_path)
+        .env("RAI_USAGE_FILE", &usage_path)
         .env_remove(PLAN_ENV)
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .spawn()
+        .context("Failed to start rai server")
+        .map(|mut server| {
+            process::supervise(&mut server, "rai server", || {
+                for s in &mut shared {
+                    s.tick(&workspace, &sandbox);
+                }
+            });
+        });
 
-    let mut shared: Vec<Shared> = if workspace.cwd.is_some() {
-        Mode::SHARED.into_iter().map(Shared::new).collect()
-    } else {
-        vec![]
-    };
-    for sandbox in &mut shared {
-        sandbox.tick(&workspace, &plan.sandbox);
+    for s in &mut shared {
+        s.stop(&workspace);
     }
-
-    let mut server = match cmd.spawn() {
-        Ok(server) => server,
-        Err(e) => {
-            for sandbox in &mut shared {
-                sandbox.stop(&workspace);
-            }
-            return Err(format!("Failed to start server sandbox: {e}"));
-        }
-    };
-
-    loop {
-        match server.try_wait() {
-            Ok(Some(status)) => {
-                eprintln!("rai server exited ({status})");
-                break;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("Failed to poll server sandbox: {e}");
-                break;
-            }
-        }
-
-        if signals::stopped() {
-            unsafe { libc::kill(server.id() as i32, libc::SIGTERM) };
-            let _ = server.wait();
-            break;
-        }
-
-        for sandbox in &mut shared {
-            sandbox.tick(&workspace, &plan.sandbox);
-        }
-
-        sleep(Duration::from_millis(100));
+    if result.is_ok() {
+        let _ = fs::remove_file(workspace.socket());
     }
-
-    for sandbox in &mut shared {
-        sandbox.stop(&workspace);
-    }
-    let _ = fs::remove_file(workspace.socket());
     drop(lock);
-    Ok(())
+    result
 }

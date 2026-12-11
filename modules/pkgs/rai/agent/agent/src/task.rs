@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use rai_ai::Tool;
 use rai_tree::ToolResult;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::ToolEnd;
+use crate::{ToolEnd, ToolOutput, parse_args};
 
 pub const NAME: &str = "subagent";
 
@@ -42,51 +43,44 @@ pub struct Task<'a> {
 
 #[async_trait]
 pub trait Spawner: Send + Sync {
-    async fn spawn(&self, task: Task<'_>, cancel: CancellationToken) -> (ToolResult, ToolEnd);
+    async fn spawn(&self, task: Task<'_>, cancel: CancellationToken) -> ToolOutput;
+}
+
+#[derive(Deserialize)]
+struct Args {
+    prompt: String,
+    #[serde(default)]
+    fork: Option<bool>,
 }
 
 pub async fn run(
-    spawner: &dyn Spawner,
+    spawner: Option<&dyn Spawner>,
     turn_id: &str,
     call_id: &str,
     args: &Value,
     cancel: &CancellationToken,
-) -> (ToolResult, ToolEnd) {
-    if let Value::String(raw) = args {
+) -> ToolOutput {
+    let Some(spawner) = spawner else {
         return (
-            ToolResult::new(format!("Invalid JSON arguments: {raw}"), true),
+            ToolResult::new("Subagents are disabled", true),
+            ToolEnd::Done,
+        );
+    };
+    let args: Args = match parse_args(args) {
+        Ok(args) => args,
+        Err(result) => return (result, ToolEnd::Done),
+    };
+    if args.prompt.trim().is_empty() {
+        return (
+            ToolResult::new("Invalid arguments: \"prompt\" must not be empty", true),
             ToolEnd::Done,
         );
     }
-    let Some(prompt) = args
-        .get("prompt")
-        .and_then(Value::as_str)
-        .filter(|v| !v.trim().is_empty())
-    else {
-        return (
-            ToolResult::new("Invalid arguments: expected {\"prompt\": string}", true),
-            ToolEnd::Done,
-        );
+    let task = Task {
+        turn_id,
+        call_id,
+        prompt: &args.prompt,
+        fork: args.fork.unwrap_or(false),
     };
-    let fork = match args.get("fork") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(fork)) => *fork,
-        Some(_) => {
-            return (
-                ToolResult::new("Invalid arguments: expected \"fork\" to be a boolean", true),
-                ToolEnd::Done,
-            );
-        }
-    };
-    spawner
-        .spawn(
-            Task {
-                turn_id,
-                call_id,
-                prompt,
-                fork,
-            },
-            cancel.child_token(),
-        )
-        .await
+    spawner.spawn(task, cancel.child_token()).await
 }

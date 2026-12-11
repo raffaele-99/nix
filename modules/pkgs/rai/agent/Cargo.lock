@@ -1173,6 +1173,7 @@ dependencies = [
  "rai-ai",
  "rai-sandbox",
  "rai-tree",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -1184,6 +1185,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "serde_plain",
  "tokio",
 ]
 
@@ -1193,20 +1195,12 @@ version = "0.1.0"
 dependencies = [
  "rai-agent",
  "rai-ai",
- "rai-client",
+ "rai-protocol",
  "rai-runtime",
  "rai-tree",
  "rai-tui",
  "serde",
  "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rai-client"
-version = "0.1.0"
-dependencies = [
- "rai-protocol",
  "tokio",
 ]
 
@@ -1269,6 +1263,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_plain",
  "uuid",
 ]
 
@@ -1280,13 +1275,12 @@ dependencies = [
  "crossterm",
  "futures",
  "pulldown-cmark",
- "rai-client",
  "rai-protocol",
- "rai-tree",
  "ratatui",
  "serde_json",
  "syntect",
  "tokio",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
@@ -1564,6 +1558,15 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_plain"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce1fc6db65a611022b23a0dec6975d63fb80a302cb3388835ff02c097258d50"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

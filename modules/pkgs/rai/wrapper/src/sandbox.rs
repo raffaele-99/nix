@@ -1,22 +1,22 @@
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread::sleep,
-    time::{Duration, Instant},
 };
 
+use anyhow::{Context, Result, bail};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
     config::SandboxConfig,
-    flags::Mode,
+    env_var,
+    flags::{Mode, Shared},
+    process,
     volumes::{VolAccess, ensure_dir, ensure_file, volume},
-    workspace::Workspace,
+    workspace::{self, Workspace},
 };
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IMAGE_BUILDER: &str = "nixos/nix:2.31.2";
 
 pub struct Running {
@@ -24,20 +24,14 @@ pub struct Running {
     pub container: String,
 }
 
-fn image() -> Result<String, String> {
-    env::var("SPRRW_RAI_IMAGE").map_err(|_| "SPRRW_RAI_IMAGE is not set".to_string())
-}
-
-fn cache_root() -> Result<PathBuf, String> {
-    let root = env::home_dir()
-        .ok_or("Could not find home directory")?
-        .join(".cache/rai-sandbox");
-    fs::create_dir_all(&root).map_err(|e| format!("Failed to create {}: {e}", root.display()))?;
+fn cache_root() -> Result<PathBuf> {
+    let root = workspace::home()?.join(".cache/rai-sandbox");
+    fs::create_dir_all(&root).with_context(|| format!("Failed to create {}", root.display()))?;
     Ok(root)
 }
 
-fn ensure_image() -> Result<String, String> {
-    let image = image()?;
+fn ensure_image() -> Result<String> {
+    let image = env_var("SPRRW_RAI_IMAGE")?;
     let inspect = Command::new("docker")
         .args(["image", "inspect", image.as_str()])
         .stdout(Stdio::null())
@@ -48,8 +42,8 @@ fn ensure_image() -> Result<String, String> {
     }
 
     let cache = cache_root()?;
-    let lock = crate::lock::open(&cache.join("image.lock"))?;
-    crate::lock::lock(&lock)?;
+    let lock = workspace::lock_file(&cache.join("image.lock"))?;
+    lock.lock().context("Failed to lock sandbox image cache")?;
 
     let inspect = Command::new("docker")
         .args(["image", "inspect", image.as_str()])
@@ -60,10 +54,8 @@ fn ensure_image() -> Result<String, String> {
         return Ok(image);
     }
 
-    let nix = env::var("SPRRW_RAI_IMAGE_NIX")
-        .map_err(|_| "SPRRW_RAI_IMAGE_NIX is not set".to_string())?;
-    let rev = env::var("SPRRW_RAI_NIXPKGS_REV")
-        .map_err(|_| "SPRRW_RAI_NIXPKGS_REV is not set".to_string())?;
+    let nix = env_var("SPRRW_RAI_IMAGE_NIX")?;
+    let rev = env_var("SPRRW_RAI_NIXPKGS_REV")?;
     let tag = image
         .rsplit_once(':')
         .map(|(_, tag)| tag)
@@ -72,7 +64,7 @@ fn ensure_image() -> Result<String, String> {
 
     let image_nix = cache.join("image.nix");
     fs::copy(&nix, &image_nix)
-        .map_err(|e| format!("Failed to stage {}: {e}", image_nix.display()))?;
+        .with_context(|| format!("Failed to stage {}", image_nix.display()))?;
 
     let image_mount = format!(
         "type=bind,source={},target=/src/image.nix,readonly",
@@ -102,7 +94,7 @@ fn ensure_image() -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("Failed to build the sandbox image: {e}"))?;
+        .context("Failed to build the sandbox image")?;
 
     let stdout = build.stdout.take().expect("piped stdout");
     let mut load = Command::new("docker")
@@ -111,34 +103,36 @@ fn ensure_image() -> Result<String, String> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("Failed to load the sandbox image: {e}"))?;
+        .context("Failed to load the sandbox image")?;
 
     let build_status = build
         .wait()
-        .map_err(|e| format!("Failed to wait for the sandbox image build: {e}"))?;
+        .context("Failed to wait for the sandbox image build")?;
     let load_status = load
         .wait()
-        .map_err(|e| format!("Failed to wait for the sandbox image load: {e}"))?;
+        .context("Failed to wait for the sandbox image load")?;
     if !build_status.success() || !load_status.success() {
-        return Err(format!("Failed to build sandbox image {image}"));
+        bail!("Failed to build sandbox image {image}");
     }
     Ok(image)
 }
 
 fn container_name(workspace: &Workspace, id: &str) -> String {
-    let digest = Sha256::digest(workspace.dir.to_string_lossy().as_bytes());
-    let hash: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("rai-{hash}-{id}")
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(workspace.dir.to_string_lossy().as_bytes())
+    );
+    format!("rai-{}-{id}", &digest[..12])
 }
 
-fn protect_git(cwd: &Path, cmd: &mut Command) -> Result<(), String> {
+fn protect_git(cwd: &Path, cmd: &mut Command) -> Result<()> {
     let git = cwd.join(".git");
     if fs::symlink_metadata(&git).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
+        bail!(
             "refusing to mount {}: {} is a symlink and can't be made read-only",
             cwd.display(),
             git.display()
-        ));
+        );
     }
     if git.is_file() {
         cmd.args(volume(git.display(), git.display(), VolAccess::Ro));
@@ -157,9 +151,10 @@ fn protect_git(cwd: &Path, cmd: &mut Command) -> Result<(), String> {
 pub fn spawn(
     workspace: &Workspace,
     id: &str,
-    mode: Mode,
+    shared: Option<Shared>,
     config: &SandboxConfig,
-) -> Result<Running, String> {
+) -> Result<Running> {
+    let mode = shared.map_or(Mode::Session, Mode::from);
     let image = ensure_image()?;
     let container = container_name(workspace, id);
 
@@ -174,7 +169,7 @@ pub fn spawn(
         &meta,
         json!({ "mode": mode.as_str(), "container": &container }).to_string(),
     )
-    .map_err(|e| format!("Failed to write {}: {e}", meta.display()))?;
+    .with_context(|| format!("Failed to write {}", meta.display()))?;
 
     let mut cmd = Command::new("docker");
     cmd.args(["run", "--detach", "--init", "--name", container.as_str()])
@@ -213,12 +208,12 @@ pub fn spawn(
 
     let output = cmd
         .output()
-        .map_err(|e| format!("Failed to start sandbox {id}: {e}"))?;
+        .with_context(|| format!("Failed to start sandbox {id}"))?;
     if !output.status.success() {
-        return Err(format!(
+        bail!(
             "Failed to start sandbox {id}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        );
     }
 
     let child = Command::new("docker")
@@ -226,57 +221,35 @@ pub fn spawn(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to watch sandbox {id}: {e}"))?;
+        .with_context(|| format!("Failed to watch sandbox {id}"))?;
 
     Ok(Running { child, container })
 }
 
-pub fn wait_ready(workspace: &Workspace, id: &str, child: &mut Child) -> Result<(), String> {
-    let container = container_name(workspace, id);
-    let log = workspace.tools_log_file();
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| format!("Failed to poll the session sandbox: {e}"))?
-        {
-            return Err(format!(
-                "Session sandbox exited before it was ready ({status}), see {}",
-                log.display()
-            ));
-        }
-
-        let running = Command::new("docker")
-            .args(["inspect", "-f", "{{.State.Running}}", container.as_str()])
-            .output();
-        if matches!(&running, Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
-        {
-            let ready = Command::new("docker")
-                .args([
-                    "exec",
-                    container.as_str(),
-                    "test",
-                    "-e",
-                    "/run/pi-sandbox-ready",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if matches!(ready, Ok(status) if status.success()) {
-                return Ok(());
-            }
-        }
-
-        if Instant::now() > deadline {
-            return Err(format!(
-                "Timed out waiting for the session sandbox, see {}",
-                log.display()
-            ));
-        }
-
-        sleep(Duration::from_millis(50));
+fn is_ready(container: &str) -> bool {
+    let running = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", container])
+        .output();
+    if !matches!(&running, Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+    {
+        return false;
     }
+    let ready = Command::new("docker")
+        .args(["exec", container, "test", "-e", "/run/pi-sandbox-ready"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(ready, Ok(status) if status.success())
+}
+
+pub fn wait_ready(workspace: &Workspace, id: &str, child: &mut Child) -> Result<()> {
+    let container = container_name(workspace, id);
+    process::wait_until(
+        child,
+        "session sandbox",
+        &workspace.tools_log_file(),
+        || is_ready(&container).then_some(()),
+    )
 }
 
 pub fn cleanup(workspace: &Workspace, id: &str) {

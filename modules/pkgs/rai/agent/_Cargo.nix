@@ -73,16 +73,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "rai-client" = rec {
-      packageId = "rai-client";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "rai-client";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "rai-protocol" = rec {
       packageId = "rai-protocol";
       build = internal.buildRustCrateWithFeatures {
@@ -3582,6 +3572,11 @@ rec {
             packageId = "rai-tree";
           }
           {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
             name = "serde_json";
             packageId = "serde_json";
           }
@@ -3614,6 +3609,10 @@ rec {
             packageId = "serde_json";
           }
           {
+            name = "serde_plain";
+            packageId = "serde_plain";
+          }
+          {
             name = "tokio";
             packageId = "tokio";
             features = [ "rt-multi-thread" "macros" "net" "io-util" "sync" "time" "signal" "process" ];
@@ -3643,8 +3642,8 @@ rec {
             packageId = "rai-ai";
           }
           {
-            name = "rai-client";
-            packageId = "rai-client";
+            name = "rai-protocol";
+            packageId = "rai-protocol";
           }
           {
             name = "rai-runtime";
@@ -3666,25 +3665,6 @@ rec {
           {
             name = "serde_json";
             packageId = "serde_json";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "rt-multi-thread" "macros" "net" "io-util" "sync" "time" "signal" "process" ];
-          }
-        ];
-
-      };
-      "rai-client" = rec {
-        crateName = "rai-client";
-        version = "0.1.0";
-        edition = "2024";
-        src = lib.cleanSourceWith { filter = sourceFilter;  src = ./client; };
-        libName = "rai_client";
-        dependencies = [
-          {
-            name = "rai-protocol";
-            packageId = "rai-protocol";
           }
           {
             name = "tokio";
@@ -3882,6 +3862,10 @@ rec {
             packageId = "serde_json";
           }
           {
+            name = "serde_plain";
+            packageId = "serde_plain";
+          }
+          {
             name = "uuid";
             packageId = "uuid";
             features = [ "v7" ];
@@ -3915,16 +3899,8 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "rai-client";
-            packageId = "rai-client";
-          }
-          {
             name = "rai-protocol";
             packageId = "rai-protocol";
-          }
-          {
-            name = "rai-tree";
-            packageId = "rai-tree";
           }
           {
             name = "ratatui";
@@ -3945,6 +3921,10 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [ "rt-multi-thread" "macros" "net" "io-util" "sync" "time" "signal" "process" ];
+          }
+          {
+            name = "unicode-segmentation";
+            packageId = "unicode-segmentation";
           }
           {
             name = "unicode-width";
@@ -4976,6 +4956,22 @@ rec {
           "std" = [ "memchr/std" "serde_core/std" ];
         };
         resolvedDefaultFeatures = [ "default" "std" ];
+      };
+      "serde_plain" = rec {
+        crateName = "serde_plain";
+        version = "1.0.2";
+        edition = "2018";
+        sha256 = "0l4d4nbw00pz6n43icrc605bhgynfmlyq39sn8i10qasnrnzrqcw";
+        authors = [
+          "Armin Ronacher <armin.ronacher@active-4.com>"
+        ];
+        dependencies = [
+          {
+            name = "serde";
+            packageId = "serde";
+          }
+        ];
+
       };
       "sha2" = rec {
         crateName = "sha2";

@@ -1,68 +1,58 @@
 use std::{
-    env, fs,
-    io::Read,
+    fs::TryLockError,
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::Path,
-    process::Command,
-    thread,
-    time::Duration,
+    process::{Command, ExitCode},
 };
 
-use serde_json::json;
-use tempfile::tempdir;
+use anyhow::{Context, Result, bail};
 
 use crate::{
-    flags::Flags,
-    lock,
+    agent_config::AgentConfig,
+    env_var,
+    flags::{Flags, Mode},
     project_config::{self, Project},
-    session, supervisor,
+    session::Session,
+    socket::{drain, hold_connection},
+    supervisor,
     workspace::Workspace,
 };
 
-const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
 const START_ATTEMPTS: usize = 3;
 
-pub fn launch(workspace: &Workspace, flags: &Flags) -> Result<(), String> {
-    let mut session = if workspace.cwd.is_none() && workspace.profile.sandboxed() {
-        let id = session::new_id()?;
-        let child = session::spawn(workspace, &id, &flags.sandbox)?;
-        Some((id, child))
-    } else {
-        None
+pub fn launch(workspace: &Workspace, flags: &Flags) -> Result<ExitCode> {
+    let mut session = match flags.mode {
+        Mode::Session => Some(Session::start(workspace, &flags.sandbox)?),
+        _ => None,
     };
 
-    let result = (|| {
-        let launch_lock = lock::open(&workspace.launch_lock())?;
-        lock::lock(&launch_lock)?;
-        let hold = connect_or_start(workspace, flags)?;
-        drop(launch_lock);
+    let launch_lock = workspace.launch_lock()?;
+    launch_lock
+        .lock()
+        .context("Failed to take the launch lock")?;
+    let hold = connect_or_start(workspace, flags)?;
+    drop(launch_lock);
 
-        if let Some((id, child)) = &mut session {
-            session::wait_ready(workspace, id, child)?;
-        }
-
-        let session_id = session.as_ref().map(|(id, _)| id.clone());
-        let result = run_client(workspace, flags, session_id);
-        let _ = hold.shutdown(Shutdown::Both);
-        result
-    })();
-
-    if let Some((_, child)) = &mut session {
-        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-        let _ = child.wait();
+    if let Some(session) = &mut session {
+        session.wait_ready(workspace)?;
     }
 
+    let result = run_client(workspace, flags, session.as_ref().map(|s| s.id.as_str()));
+    let _ = hold.shutdown(Shutdown::Both);
     result
 }
 
-fn connect_or_start(workspace: &Workspace, flags: &Flags) -> Result<UnixStream, String> {
+fn connect_or_start(workspace: &Workspace, flags: &Flags) -> Result<UnixStream> {
     for _ in 0..START_ATTEMPTS {
-        let server_lock = lock::open(&workspace.server_lock())?;
+        let server_lock = workspace.server_lock()?;
 
-        if lock::try_lock(&server_lock)? {
-            let hold = supervisor::spawn(workspace, server_lock, &flags.project, &flags.sandbox)?;
-            return Ok(drain(hold));
+        match server_lock.try_lock() {
+            Ok(()) => {
+                drop(server_lock);
+                return supervisor::spawn(workspace, &flags.project, &flags.sandbox).map(drain);
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e).context("Failed to take the server lock"),
         }
 
         if let Some(hold) = hold_connection(&workspace.socket()) {
@@ -70,72 +60,48 @@ fn connect_or_start(workspace: &Workspace, flags: &Flags) -> Result<UnixStream, 
             return Ok(drain(hold));
         }
 
-        lock::lock(&server_lock)?;
+        server_lock
+            .lock()
+            .context("Failed to take the server lock")?;
     }
 
-    Err(format!(
+    bail!(
         "Failed to start the rai server for workspace '{}'",
         workspace.name
-    ))
+    )
 }
 
-fn check_snapshot(workspace: &Workspace, project: &Project) -> Result<(), String> {
-    let running = fs::read_to_string(workspace.project_config_snapshot()).unwrap_or_default();
-    if running != project_config::snapshot(project) {
-        return Err(format!(
+fn check_snapshot(workspace: &Workspace, project: &Project) -> Result<()> {
+    if project_config::load_snapshot(&workspace.project_config_snapshot())? != *project {
+        bail!(
             "Sandbox settings, {} or {} changed; exit all rai clients for this workspace to apply it",
             project_config::CONFIG_FILE,
             project_config::AGENTS_FILE
-        ));
+        );
     }
     Ok(())
 }
 
-pub fn hold_connection(socket: &Path) -> Option<UnixStream> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(GREETING_TIMEOUT)).ok()?;
-    let mut byte = [0u8; 1];
-    match stream.read(&mut byte) {
-        Ok(1) => {}
-        _ => return None,
+fn run_client(workspace: &Workspace, flags: &Flags, session: Option<&str>) -> Result<ExitCode> {
+    let agent = env_var("SPRRW_RAI_AGENT")?;
+    let socket = workspace.socket();
+
+    let (_config_dir, config_path) = AgentConfig::Client {
+        socket: &socket,
+        session,
+        mode: flags.mode,
+        model: flags.model.as_ref(),
+        daybreak: flags.daybreak,
+        subagent_model: flags.subagent_model.as_ref(),
+        default_goal: flags.default_goal.as_deref(),
+        goal_limit: flags.goal_limit,
     }
-    stream.set_read_timeout(None).ok()?;
-    Some(stream)
-}
+    .write()?;
 
-fn drain(stream: UnixStream) -> UnixStream {
-    if let Ok(mut reader) = stream.try_clone() {
-        thread::spawn(move || {
-            let mut buf = [0u8; 65536];
-            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
-        });
-    }
-    stream
-}
-
-fn run_client(workspace: &Workspace, flags: &Flags, session: Option<String>) -> Result<(), String> {
-    let agent = env::var("SPRRW_RAI_AGENT").map_err(|_| "SPRRW_RAI_AGENT is not set")?;
-
-    let config_dir = tempdir().map_err(|e| format!("Failed to create config dir: {e}"))?;
-    let config_path = config_dir.path().join("config.json");
-    let config = json!({
-        "role": "client",
-        "socket": workspace.socket(),
-        "session": session,
-        "mode": flags.mode.as_str(),
-        "model": flags.model,
-        "daybreak": flags.daybreak,
-        "subagent_model": flags.subagent_model,
-        "default_goal": flags.default_goal,
-        "goal_limit": flags.goal_limit,
-    });
-    fs::write(&config_path, config.to_string())
-        .map_err(|e| format!("Failed to write client config: {e}"))?;
-
-    Command::new(agent)
+    let status = Command::new(agent)
         .env("RAI_CONFIG_PATH", &config_path)
         .status()
-        .map_err(|e| format!("Failed to launch the rai client: {e}"))?;
+        .context("Failed to launch the rai client")?;
 
-    Ok(())
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }

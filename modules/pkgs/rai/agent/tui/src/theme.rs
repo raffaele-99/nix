@@ -1,12 +1,9 @@
-#![allow(dead_code)]
-
 use ratatui::style::{Color, Modifier, Style};
 
 const fn rgb(hex: u32) -> Color {
     Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-pub const BLACK: Color = rgb(0x080808);
 pub const WHITE: Color = rgb(0xc6c6c6);
 pub const GREY70: Color = rgb(0xb2b2b2);
 pub const GREY58: Color = rgb(0x949494);
@@ -39,8 +36,6 @@ pub const DIM: Color = GREY39;
 pub const TEXT: Color = WHITE;
 pub const THINKING_TEXT: Color = GREY58;
 pub const SELECTED_BG: Color = VISUAL;
-pub const SEARCH_MATCH_BG: Color = KHAKI;
-pub const SEARCH_MATCH_TEXT: Color = BLACK;
 pub const USER_MESSAGE_BG: Color = GREY11;
 pub const USER_MESSAGE_TEXT: Color = WHITE;
 pub const TOOL_PENDING_BG: Color = GREY13;

@@ -7,12 +7,13 @@ use std::{
     },
 };
 
-use rai_protocol::{ClientMsg, Event, Hello, Request, Response, ServerMsg, read_msg, write_msg};
 use tokio::{
     io::BufReader,
     net::UnixStream,
     sync::{mpsc, oneshot},
 };
+
+use crate::{ClientMsg, Event, Hello, Request, Response, ServerMsg, read_msg, write_msg};
 
 pub enum Incoming {
     Event(Event),
@@ -23,12 +24,7 @@ pub enum Incoming {
     Error(String),
 }
 
-enum Waiter {
-    Reply(oneshot::Sender<Result<Response, String>>),
-    Forward,
-}
-
-type Waiters = Arc<Mutex<HashMap<u64, Waiter>>>;
+type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, String>>>>>;
 
 pub struct Connection {
     out: mpsc::UnboundedSender<ClientMsg>,
@@ -62,7 +58,7 @@ impl Connection {
             }
         });
 
-        let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
+        let waiters = Waiters::default();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let reader_waiters = waiters.clone();
         tokio::spawn(async move {
@@ -87,22 +83,22 @@ impl Connection {
         Ok((Arc::new(conn), hello, in_rx))
     }
 
-    fn send_with(&self, request: Request, waiter: Waiter) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.waiters.lock().unwrap().insert(id, waiter);
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn send(&self, request: Request) -> u64 {
+        let id = self.next_id();
         let _ = self.out.send(ClientMsg { id, request });
         id
     }
 
-    pub fn send(&self, request: Request) -> u64 {
-        self.send_with(request, Waiter::Forward)
-    }
-
     pub async fn request(&self, request: Request) -> Result<Response, String> {
         let (tx, rx) = oneshot::channel();
-        self.send_with(request, Waiter::Reply(tx));
-        rx.await
-            .map_err(|_| "Server disconnected".to_string())?
+        let id = self.next_id();
+        self.waiters.lock().unwrap().insert(id, tx);
+        let _ = self.out.send(ClientMsg { id, request });
+        rx.await.map_err(|_| "Server disconnected".to_string())?
     }
 }
 
@@ -112,17 +108,13 @@ fn route(waiters: &Waiters, incoming: &mpsc::UnboundedSender<Incoming>, msg: Ser
         ServerMsg::Event { event } => {
             let _ = incoming.send(Incoming::Event(event));
         }
-        ServerMsg::Response { id, result } => {
-            let waiter = waiters.lock().unwrap().remove(&id);
-            match waiter {
-                Some(Waiter::Reply(tx)) => {
-                    let _ = tx.send(result);
-                }
-                Some(Waiter::Forward) => {
-                    let _ = incoming.send(Incoming::Response { id, result });
-                }
-                None => {}
+        ServerMsg::Response { id, result } => match waiters.lock().unwrap().remove(&id) {
+            Some(tx) => {
+                let _ = tx.send(result);
             }
-        }
+            None => {
+                let _ = incoming.send(Incoming::Response { id, result });
+            }
+        },
     }
 }

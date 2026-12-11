@@ -8,7 +8,7 @@ After login, restart any running `rai` workspace and select an `anthropic-consol
 
 ## Sandbox mounts and environment
 
-The global config and a project's `rai-config.json` both accept a `sandbox` object. For example, add this field alongside `defaultModel` in the global config to provide Atom to every Docker sandbox:
+The global config (`~/.rai/config.json`) and a project's `rai-config.json` both accept a `sandbox` object. For example, add this field alongside `defaultModel` in the global config to provide Atom to every Docker sandbox:
 
 ```json
 {

@@ -8,4 +8,5 @@ rai-ai.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_plain.workspace = true
 uuid.workspace = true

@@ -1,14 +1,18 @@
-use std::env;
+use std::{env, path::PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
 use crate::{
     Args,
-    config::{self, SandboxConfig},
+    config::SandboxConfig,
     daybreak::Daybreak,
-    project_config::{self, GoalLimit, Project, SubagentModel},
-    workspace::Profile,
+    project_config::{self, GoalLimit, ModelKey, Project, RaiConfig, SubagentModel},
+    workspace::{self, Profile},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     Ro,
     Rw,
@@ -18,8 +22,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const SHARED: [Mode; 3] = [Mode::Ro, Mode::Rw, Mode::RwGit];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Ro => "ro",
@@ -29,23 +31,42 @@ impl Mode {
             Mode::None => "none",
         }
     }
+}
 
-    pub fn shared_id(self) -> &'static str {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shared {
+    Ro,
+    Rw,
+    RwGit,
+}
+
+impl Shared {
+    pub const ALL: [Shared; 3] = [Shared::Ro, Shared::Rw, Shared::RwGit];
+
+    pub fn id(self) -> &'static str {
         match self {
-            Mode::Ro => "ro",
-            Mode::Rw => "rw",
-            Mode::RwGit => "rw-git",
-            Mode::Session => unreachable!("session sandboxes have random ids"),
-            Mode::None => unreachable!("no sandbox has no id"),
+            Shared::Ro => "ro",
+            Shared::Rw => "rw",
+            Shared::RwGit => "rw_git",
         }
     }
 }
 
-#[derive(Clone, Debug)]
+impl From<Shared> for Mode {
+    fn from(shared: Shared) -> Mode {
+        match shared {
+            Shared::Ro => Mode::Ro,
+            Shared::Rw => Mode::Rw,
+            Shared::RwGit => Mode::RwGit,
+        }
+    }
+}
+
 pub struct Flags {
     pub profile: Profile,
     pub mode: Mode,
-    pub model: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub model: Option<ModelKey>,
     pub daybreak: Option<Daybreak>,
     pub subagent_model: Option<SubagentModel>,
     pub default_goal: Option<String>,
@@ -55,7 +76,7 @@ pub struct Flags {
 }
 
 impl Flags {
-    pub fn from_args(args: &Args) -> Result<Flags, String> {
+    pub fn from_args(args: &Args) -> Result<Flags> {
         let profile = if args.search {
             Profile::Search
         } else if args.bare {
@@ -64,30 +85,29 @@ impl Flags {
             Profile::Standard
         };
 
-        let share_cwd = profile.sandboxed() && (args.cwd || args.ro_cwd || args.git);
-        let (mut project, agents_md) = if share_cwd {
-            let cwd = env::current_dir()
-                .map_err(|e| format!("Failed to resolve the current directory: {e}"))?;
-            (
-                project_config::find(&cwd)?,
-                project_config::read_agents_md(&cwd)?,
-            )
-        } else {
-            (None, None)
+        let cwd = (profile.sandboxed() && (args.cwd || args.ro_cwd || args.git))
+            .then(current_dir)
+            .transpose()?;
+        let (mut project, agents_md) = match &cwd {
+            Some(cwd) => (
+                project_config::find(cwd)?,
+                project_config::read_agents_md(cwd)?,
+            ),
+            None => (None, None),
         };
         let sandbox = if profile.sandboxed() {
             let overrides = project
                 .as_mut()
                 .and_then(|(path, config)| config.sandbox.take().map(|s| (path.as_path(), s)));
-            SandboxConfig::load(&config::path()?, overrides)?
+            SandboxConfig::load(&workspace::user_config_path()?, overrides)?
         } else {
             SandboxConfig::default()
         };
-        let config_git = project.as_ref().is_some_and(|(_, c)| c.git);
+        let config = project.as_ref().map(|(_, c)| c);
 
         let mode = if !profile.sandboxed() {
             Mode::None
-        } else if args.git || (args.cwd && config_git) {
+        } else if args.git || (args.cwd && config.is_some_and(|c| c.git)) {
             Mode::RwGit
         } else if args.cwd {
             Mode::Rw
@@ -97,68 +117,65 @@ impl Flags {
             Mode::Session
         };
 
-        if let (Some(model), Some((path, config))) = (&args.model, &project)
-            && let Some(allowed) = &config.models_list
-            && !allowed.contains(model)
-        {
-            return Err(format!(
-                "Model '{model}' is not in \"models-list\" of {}",
-                path.display()
-            ));
+        if let Some(model) = &args.model {
+            ensure_allowed("Model", model, &project)?;
         }
 
         let subagent_model = match &args.subagent_model {
-            Some(model) => Some(SubagentModel::try_from(model.clone())?),
-            None if profile.subagents() => {
-                project.as_ref().and_then(|(_, c)| c.subagent_model.clone())
-            }
+            Some(model) => Some(model.clone()),
+            None if profile.subagents() => config.and_then(|c| c.subagent_model.clone()),
             None => None,
         };
-
-        if let (Some(key), Some((path, config))) = (
-            subagent_model.as_ref().and_then(SubagentModel::key),
-            &project,
-        ) && let Some(allowed) = &config.models_list
-            && !allowed.iter().any(|m| m == key)
-        {
-            return Err(format!(
-                "Subagent model '{key}' is not in \"models-list\" of {}",
-                path.display()
-            ));
+        if let Some(SubagentModel::Model(key)) = &subagent_model {
+            ensure_allowed("Subagent model", key, &project)?;
         }
 
-        let daybreak = args
-            .daybreak
-            .or_else(|| project.as_ref().and_then(|(_, c)| c.daybreak));
-
-        let default_goal = project
-            .as_ref()
-            .and_then(|(_, c)| c.default_goal.clone())
-            .filter(|g| !g.trim().is_empty());
-        let goal_limit = project.as_ref().and_then(|(_, c)| c.goal_limit);
+        let sandbox_fingerprint = if cwd.is_some() {
+            sandbox.fingerprint()
+        } else {
+            None
+        };
 
         Ok(Flags {
             profile,
             mode,
+            cwd,
             model: args.model.clone(),
-            daybreak,
+            daybreak: args.daybreak.or_else(|| config.and_then(|c| c.daybreak)),
             subagent_model,
-            default_goal,
-            goal_limit,
+            default_goal: config
+                .and_then(|c| c.default_goal.clone())
+                .filter(|g| !g.trim().is_empty()),
+            goal_limit: config.and_then(|c| c.goal_limit),
             project: Project {
                 config: project.map(|(_, config)| config),
                 agents_md,
-                sandbox_fingerprint: if share_cwd {
-                    sandbox.fingerprint()
-                } else {
-                    None
-                },
+                sandbox_fingerprint,
             },
             sandbox,
         })
     }
+}
 
-    pub fn share_cwd(&self) -> bool {
-        !matches!(self.mode, Mode::Session | Mode::None)
+fn current_dir() -> Result<PathBuf> {
+    env::current_dir()
+        .and_then(|p| p.canonicalize())
+        .context("Failed to resolve the current directory")
+}
+
+fn ensure_allowed(
+    label: &str,
+    model: &ModelKey,
+    project: &Option<(PathBuf, RaiConfig)>,
+) -> Result<()> {
+    if let Some((path, config)) = project
+        && let Some(allowed) = &config.models_list
+        && !allowed.contains(model)
+    {
+        bail!(
+            "{label} '{model}' is not in \"models-list\" of {}",
+            path.display()
+        );
     }
+    Ok(())
 }

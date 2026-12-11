@@ -1,103 +1,157 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
-use crate::{ModelInfo, StopReason};
+use crate::{ModelInfo, StopReason, Thinking};
 
-static NULL: Value = Value::Null;
+type Extra = Map<String, Value>;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Block<'a> {
-    Text(&'a str),
-    Thinking { text: &'a str, redacted: bool },
-    ToolCall(ToolCall<'a>),
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PiStop {
+    #[default]
+    Pending,
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCall<'a> {
-    pub id: &'a str,
-    pub name: &'a str,
-    pub arguments: &'a Value,
-    pub error: Option<&'a str>,
+impl From<PiStop> for StopReason {
+    fn from(stop: PiStop) -> StopReason {
+        match stop {
+            PiStop::Stop => StopReason::Stop,
+            PiStop::Length => StopReason::Length,
+            PiStop::ToolUse => StopReason::ToolUse,
+            PiStop::Aborted => StopReason::Aborted,
+            PiStop::Pending | PiStop::Error => StopReason::Error,
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Usage {
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[default]
+    Assistant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_error: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Content {
+    Text {
+        #[serde(default)]
+        text: String,
+        #[serde(flatten)]
+        extra: Extra,
+    },
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        redacted: bool,
+        #[serde(flatten)]
+        extra: Extra,
+    },
+    ToolCall(ToolCall),
+    #[serde(untagged)]
+    Other(Value),
+}
+
+impl Content {
+    pub fn has_content(&self) -> bool {
+        match self {
+            Content::Text { text, .. } => !text.is_empty(),
+            Content::Thinking {
+                thinking, redacted, ..
+            } => *redacted || !thinking.is_empty(),
+            Content::ToolCall(_) | Content::Other(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Cost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub total: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
-    pub total: u64,
-    pub cost: f64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost: Cost,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(transparent)]
-pub struct AssistantMessage(pub Value);
-
-fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
+#[serde(rename_all = "camelCase")]
+pub struct AssistantMessage {
+    pub role: Role,
+    #[serde(default)]
+    pub content: Vec<Content>,
+    pub api: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub usage: TokenUsage,
+    #[serde(default)]
+    pub stop_reason: PiStop,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<Thinking>,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 impl AssistantMessage {
-    pub fn pending(info: &ModelInfo, thinking: &str, timestamp: i64) -> AssistantMessage {
-        AssistantMessage(json!({
-            "role": "assistant",
-            "content": [],
-            "api": info.api,
-            "provider": info.provider,
-            "model": info.model,
-            "usage": {
-                "input": 0,
-                "output": 0,
-                "cacheRead": 0,
-                "cacheWrite": 0,
-                "totalTokens": 0,
-                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
-            },
-            "stopReason": "pending",
-            "thinkingLevel": thinking,
-            "timestamp": timestamp,
-        }))
+    pub fn pending(info: &ModelInfo, thinking: Thinking, timestamp: i64) -> AssistantMessage {
+        AssistantMessage {
+            api: info.api.clone(),
+            provider: info.provider.clone(),
+            model: info.model.clone(),
+            thinking_level: Some(thinking),
+            timestamp,
+            ..AssistantMessage::default()
+        }
     }
 
-    pub fn blocks(&self) -> Vec<Block<'_>> {
-        let Some(content) = self.0.get("content").and_then(Value::as_array) else {
-            return vec![];
-        };
-        content
-            .iter()
-            .filter_map(|b| match str_field(b, "type")? {
-                "text" => Some(Block::Text(str_field(b, "text").unwrap_or_default())),
-                "thinking" => Some(Block::Thinking {
-                    text: str_field(b, "thinking").unwrap_or_default(),
-                    redacted: b.get("redacted").and_then(Value::as_bool).unwrap_or(false),
-                }),
-                "toolCall" => Some(Block::ToolCall(ToolCall {
-                    id: str_field(b, "id").unwrap_or_default(),
-                    name: str_field(b, "name").unwrap_or_default(),
-                    arguments: b.get("arguments").unwrap_or(&NULL),
-                    error: str_field(b, "argumentsError"),
-                })),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn tool_calls(&self) -> Vec<ToolCall<'_>> {
-        self.blocks()
-            .into_iter()
-            .filter_map(|b| match b {
-                Block::ToolCall(call) => Some(call),
-                _ => None,
-            })
-            .collect()
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.content.iter().filter_map(|c| match c {
+            Content::ToolCall(call) => Some(call),
+            _ => None,
+        })
     }
 
     pub fn text(&self) -> String {
-        self.blocks()
-            .into_iter()
-            .filter_map(|b| match b {
-                Block::Text(text) => Some(text),
+        self.content
+            .iter()
+            .filter_map(|c| match c {
+                Content::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -105,64 +159,17 @@ impl AssistantMessage {
     }
 
     pub fn has_content(&self) -> bool {
-        self.blocks().iter().any(|b| match b {
-            Block::Text(text) => !text.is_empty(),
-            Block::Thinking { text, redacted } => *redacted || !text.is_empty(),
-            Block::ToolCall(_) => true,
-        })
+        self.content.iter().any(Content::has_content)
     }
 
-    pub fn usage(&self) -> Option<Usage> {
-        let usage = self.0.get("usage")?;
-        let get = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let total = get("totalTokens");
-        if total == 0 {
-            return None;
-        }
-        Some(Usage {
-            input: get("input"),
-            output: get("output"),
-            cache_read: get("cacheRead"),
-            cache_write: get("cacheWrite"),
-            total,
-            cost: usage
-                .get("cost")
-                .and_then(|c| c.get("total"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-        })
-    }
-
-    pub fn pi_stop_reason(&self) -> Option<&str> {
-        str_field(&self.0, "stopReason")
-    }
-
-    pub fn stop_reason(&self) -> StopReason {
-        StopReason::from_pi(self.pi_stop_reason().unwrap_or_default())
-    }
-
-    pub fn error_message(&self) -> Option<&str> {
-        str_field(&self.0, "errorMessage")
-    }
-
-    pub fn thinking_level(&self) -> Option<&str> {
-        str_field(&self.0, "thinkingLevel")
+    pub fn usage(&self) -> Option<&TokenUsage> {
+        (self.usage.total_tokens > 0).then_some(&self.usage)
     }
 
     pub fn is_replayable(&self) -> bool {
         !matches!(
-            self.pi_stop_reason(),
-            None | Some("pending" | "error" | "aborted")
+            self.stop_reason,
+            PiStop::Pending | PiStop::Error | PiStop::Aborted
         )
-    }
-
-    pub fn set_stop_reason(&mut self, reason: &str) {
-        if let Some(obj) = self.0.as_object_mut() {
-            obj.insert("stopReason".to_string(), json!(reason));
-        }
-    }
-
-    pub fn mark_aborted(&mut self) {
-        self.set_stop_reason("aborted");
     }
 }

@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Mutex, thread::JoinHandle};
+use std::{path::PathBuf, sync::Mutex};
 
 use rai_protocol::Event;
 use rai_tree::Store;
@@ -13,14 +13,14 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn spawn(store: Store, events: broadcast::Sender<Event>) -> (Writer, JoinHandle<()>) {
+    pub fn spawn(store: Store, events: broadcast::Sender<Event>) -> Writer {
         let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
-        let handle = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             while let Some(job) = rx.blocking_recv() {
                 job(&store);
             }
         });
-        (Writer { tx, events }, handle)
+        Writer { tx, events }
     }
 
     pub async fn run<T: Send + 'static>(

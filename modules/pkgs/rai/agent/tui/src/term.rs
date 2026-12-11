@@ -4,11 +4,11 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use crate::text::char_width;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::Line,
 };
-use unicode_width::UnicodeWidthChar;
 
 pub static ALT: AtomicBool = AtomicBool::new(false);
 
@@ -86,7 +86,7 @@ pub fn ansi(line: &Line, width: usize) -> String {
     'spans: for span in &line.spans {
         sgr(&mut out, line.style.patch(span.style));
         for c in span.content.chars() {
-            let w = c.width().unwrap_or(0);
+            let w = char_width(c);
             if used + w > width {
                 break 'spans;
             }

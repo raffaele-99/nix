@@ -1,10 +1,14 @@
 use std::{
-    env, fs,
+    env,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
 };
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::flags::Flags;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,57 +32,90 @@ impl Profile {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Workspace {
     pub name: String,
+    pub root: PathBuf,
     pub dir: PathBuf,
     pub cwd: Option<PathBuf>,
     pub profile: Profile,
 }
 
+pub fn home() -> Result<PathBuf> {
+    env::home_dir().context("Could not find home directory")
+}
+
+pub fn root() -> Result<PathBuf> {
+    Ok(home()?.join(".rai"))
+}
+
+pub fn user_config_path() -> Result<PathBuf> {
+    let path = root()?.join("config.json");
+    if !path.is_file() {
+        bail!("{} does not exist", path.display());
+    }
+    Ok(path)
+}
+
 impl Workspace {
-    pub fn resolve(share_cwd: bool, profile: Profile) -> Result<Workspace, String> {
-        let root = state_root()?.join("workspaces");
+    pub fn resolve(flags: &Flags) -> Result<Workspace> {
+        let root = root()?;
 
-        let (name, cwd) = match profile {
-            Profile::Search => ("search".to_string(), None),
-            Profile::Bare => ("bare".to_string(), None),
-            Profile::Standard if share_cwd => {
-                let cwd = env::current_dir()
-                    .and_then(|p| p.canonicalize())
-                    .map_err(|e| format!("Failed to resolve the current directory: {e}"))?;
-                (cwd_workspace_name(&cwd), Some(cwd))
-            }
-            Profile::Standard => ("general".to_string(), None),
+        let name = match (flags.profile, &flags.cwd) {
+            (Profile::Search, _) => "search".to_string(),
+            (Profile::Bare, _) => "bare".to_string(),
+            (Profile::Standard, Some(cwd)) => cwd_workspace_name(cwd),
+            (Profile::Standard, None) => "general".to_string(),
         };
+
         let workspace = Workspace {
-            dir: root.join(&name),
+            dir: root.join("workspaces").join(&name),
+            root,
             name,
-            cwd,
-            profile,
+            cwd: flags.cwd.clone(),
+            profile: flags.profile,
         };
 
-        workspace.ensure_dirs()?;
+        let dirs = [
+            workspace.db_dir(),
+            workspace.run_dir(),
+            workspace.sandboxes_dir(),
+            workspace.root.join("sockets"),
+        ];
+        for dir in dirs {
+            fs::create_dir_all(&dir)
+                .with_context(|| format!("Failed to create {}", dir.display()))?;
+        }
 
         if let Some(cwd) = &workspace.cwd {
-            fs::write(workspace.dir.join("cwd"), cwd.as_os_str().as_encoded_bytes())
-                .map_err(|e| format!("Failed to write workspace info: {e}"))?;
+            fs::write(
+                workspace.dir.join("cwd"),
+                cwd.as_os_str().as_encoded_bytes(),
+            )
+            .context("Failed to write workspace info")?;
         }
 
         Ok(workspace)
     }
 
-    fn ensure_dirs(&self) -> Result<(), String> {
-        let dirs = [
-            self.db_dir(),
-            self.run_dir(),
-            self.sandboxes_dir(),
-            state_root()?.join("sockets"),
-        ];
-        for dir in dirs {
-            fs::create_dir_all(&dir)
-                .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    pub fn user_config(&self) -> Result<PathBuf> {
+        let path = self.root.join("config.json");
+        if !path.is_file() {
+            bail!("{} does not exist", path.display());
         }
-        Ok(())
+        Ok(path)
+    }
+
+    pub fn state_file(&self, name: &str) -> Result<PathBuf> {
+        fs::create_dir_all(&self.root)
+            .with_context(|| format!("Failed to create {}", self.root.display()))?;
+        let path = self.root.join(name);
+        if !path.exists() {
+            fs::write(&path, "{}\n")
+                .with_context(|| format!("Failed to create {}", path.display()))?;
+        }
+        Ok(path)
     }
 
     pub fn db_dir(&self) -> PathBuf {
@@ -102,19 +139,16 @@ impl Workspace {
     }
 
     pub fn socket(&self) -> PathBuf {
-        let digest = Sha256::digest(self.dir.to_string_lossy().as_bytes());
-        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        state_root()
-            .map(|root| root.join("sockets").join(format!("{hex}.sock")))
-            .unwrap_or_else(|_| self.dir.join("server.sock"))
+        let digest = format!("{:x}", Sha256::digest(self.dir.to_string_lossy().as_bytes()));
+        self.root.join("sockets").join(format!("{}.sock", &digest[..16]))
     }
 
-    pub fn launch_lock(&self) -> PathBuf {
-        self.dir.join("launch.lock")
+    pub fn launch_lock(&self) -> Result<File> {
+        lock_file(&self.dir.join("launch.lock"))
     }
 
-    pub fn server_lock(&self) -> PathBuf {
-        self.dir.join("server.lock")
+    pub fn server_lock(&self) -> Result<File> {
+        lock_file(&self.dir.join("server.lock"))
     }
 
     pub fn project_config_snapshot(&self) -> PathBuf {
@@ -128,31 +162,42 @@ impl Workspace {
     pub fn tools_log_file(&self) -> PathBuf {
         self.dir.join("tools.log")
     }
-}
 
-pub fn pins_file() -> Result<PathBuf, String> {
-    let root = state_root()?;
-    fs::create_dir_all(&root).map_err(|e| format!("Failed to create {}: {e}", root.display()))?;
-    let path = root.join("openrouter-pins.json");
-    if !path.exists() {
-        fs::write(&path, "{}\n").map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+    pub fn open_tools_log(&self) -> Result<File> {
+        let path = self.tools_log_file();
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("Failed to open {}", path.display()))
     }
-    Ok(path)
 }
 
-fn state_root() -> Result<PathBuf, String> {
-    let base = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => env::home_dir()
-            .ok_or("Could not find home directory")?
-            .join(".local/state"),
-    };
-    Ok(base.join("rai"))
+pub fn lock_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("Failed to open lock {}", path.display()))
+}
+
+const LOG_TAIL_LINES: usize = 10;
+
+pub fn log_tail(path: &Path) -> String {
+    let contents = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return format!("see {}", path.display());
+    }
+    let tail = &lines[lines.len().saturating_sub(LOG_TAIL_LINES)..];
+    format!("last lines of {}:\n{}", path.display(), tail.join("\n"))
 }
 
 fn cwd_workspace_name(cwd: &Path) -> String {
-    let hash = Sha256::digest(cwd.as_os_str().as_encoded_bytes());
-    let hex: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let hash = format!("{:x}", Sha256::digest(cwd.as_os_str().as_encoded_bytes()));
+    let hash = &hash[..16];
 
     let base: String = cwd
         .file_name()
@@ -160,7 +205,7 @@ fn cwd_workspace_name(cwd: &Path) -> String {
         .unwrap_or_default()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
                 c
             } else {
                 '_'
@@ -170,8 +215,8 @@ fn cwd_workspace_name(cwd: &Path) -> String {
         .collect();
 
     if base.is_empty() {
-        format!("cwd-{hex}")
+        format!("cwd-{hash}")
     } else {
-        format!("cwd-{base}-{hex}")
+        format!("cwd-{base}-{hash}")
     }
 }

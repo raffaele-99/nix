@@ -15,7 +15,7 @@ use syntect::{
 };
 
 use crate::{
-    text::{sanitize, width, wrap_styled},
+    text::{sanitize, spans_width, width, wrap_styled},
     theme::*,
 };
 
@@ -234,7 +234,7 @@ impl Renderer {
         let border = fg(MD_CODE_BLOCK_BORDER);
         self.emit(vec![Span::styled(format!("```{lang}"), border)]);
         let avail = self.avail().saturating_sub(CODE_INDENT.len()).max(1);
-        let code = code.strip_suffix('\n').unwrap_or(&code).replace('\t', "    ");
+        let code = sanitize(code.strip_suffix('\n').unwrap_or(&code));
         for line in highlight(&code, &lang) {
             for row in wrap_styled(&line, avail) {
                 let mut spans = vec![Span::raw(CODE_INDENT)];
@@ -250,12 +250,11 @@ impl Renderer {
         if cols == 0 {
             return;
         }
-        let cell_width = |c: &Vec<Span>| c.iter().map(|s| width(&s.content)).sum::<usize>();
         let mut widths: Vec<usize> = (0..cols)
             .map(|i| {
                 rows.iter()
                     .filter_map(|r| r.get(i))
-                    .map(cell_width)
+                    .map(|c| spans_width(c))
                     .max()
                     .unwrap_or(0)
                     .max(1)
@@ -295,9 +294,7 @@ impl Renderer {
                 let mut spans = vec![Span::styled("│ ", border)];
                 for (ci, w) in widths.iter().enumerate() {
                     let line = cells[ci].get(li);
-                    let used: usize = line
-                        .map(|l| l.spans.iter().map(|s| width(&s.content)).sum())
-                        .unwrap_or(0);
+                    let used = line.map_or(0, |l| spans_width(&l.spans));
                     if let Some(line) = line {
                         spans.extend(line.spans.iter().cloned());
                     }

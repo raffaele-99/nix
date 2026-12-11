@@ -10,7 +10,7 @@ use rai_protocol::{Event, SandboxInfo, SandboxState};
 use rai_sandbox::{DockerSandbox, NullSandbox, Sandbox};
 use rai_tree::SandboxMode;
 use serde::Deserialize;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use crate::ConnId;
 
@@ -54,10 +54,14 @@ pub struct SandboxPool {
     events: broadcast::Sender<Event>,
     shared: Mutex<HashMap<String, Slot>>,
     sessions: Mutex<HashMap<ConnId, Slot>>,
+    wake: Notify,
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn read_meta(path: &Path) -> Option<Meta> {
@@ -76,6 +80,7 @@ impl SandboxPool {
             events,
             shared: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
         })
     }
 
@@ -121,7 +126,7 @@ impl SandboxPool {
         loop {
             self.poll_shared().await;
             self.poll_sessions().await;
-            tokio::time::sleep(POLL_INTERVAL).await;
+            let _ = tokio::time::timeout(POLL_INTERVAL, self.wake.notified()).await;
         }
     }
 
@@ -197,7 +202,11 @@ impl SandboxPool {
         }
     }
 
-    pub async fn attach(&self, conn: ConnId, session: Option<String>) -> Result<Vec<SandboxInfo>, String> {
+    pub fn attach(
+        &self,
+        conn: ConnId,
+        session: Option<String>,
+    ) -> Result<Vec<SandboxInfo>, String> {
         if !self.sandboxed {
             if session.is_some() {
                 return Err("This workspace has no sandboxes".to_string());
@@ -217,24 +226,22 @@ impl SandboxPool {
                 Some(meta) if meta.mode == SandboxMode::Session => {}
                 _ => return Err("Unknown session".to_string()),
             }
-            {
-                let sessions = self.sessions.lock().unwrap();
-                if sessions.contains_key(&conn) {
-                    return Err("Already attached".to_string());
-                }
-                if sessions.values().any(|s| s.id == id) {
-                    return Err("Session is already attached".to_string());
-                }
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.contains_key(&conn) {
+                return Err("Already attached".to_string());
             }
-            let live = self.connect(&id, SandboxMode::Session).await;
-            self.sessions.lock().unwrap().insert(
+            if sessions.values().any(|s| s.id == id) {
+                return Err("Session is already attached".to_string());
+            }
+            sessions.insert(
                 conn,
                 Slot {
                     id,
                     mode: SandboxMode::Session,
-                    live,
+                    live: None,
                 },
             );
+            self.wake.notify_one();
         }
 
         let mut list: Vec<SandboxInfo> = self
@@ -263,11 +270,7 @@ impl SandboxPool {
             .map(|s| s.id.clone())
     }
 
-    pub fn get(
-        &self,
-        conn: ConnId,
-        id: &str,
-    ) -> Result<(Arc<dyn Sandbox>, SandboxMode), String> {
+    pub fn get(&self, conn: ConnId, id: &str) -> Result<(Arc<dyn Sandbox>, SandboxMode), String> {
         if !self.sandboxed {
             return match id {
                 NO_SANDBOX_ID => Ok((Arc::new(NullSandbox) as Arc<dyn Sandbox>, SandboxMode::None)),

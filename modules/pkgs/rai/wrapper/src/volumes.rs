@@ -1,5 +1,7 @@
 use std::{fmt::Display, fs, path::Path};
 
+use anyhow::{Context, Result};
+
 pub enum VolAccess {
     Ro,
     Rw,
@@ -25,16 +27,16 @@ pub fn volume(host: impl Display, guest: impl Display, access: VolAccess) -> [St
     ["--mount".to_string(), mount]
 }
 
-pub fn ensure_dir(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| format!("Failed to create {}: {e}", path.display()))
+pub fn ensure_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path).with_context(|| format!("Failed to create {}", path.display()))
 }
 
-pub fn ensure_file(path: &Path) -> Result<(), String> {
+pub fn ensure_file(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
     if !path.exists() {
-        fs::write(path, "").map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+        fs::write(path, "").with_context(|| format!("Failed to create {}", path.display()))?;
     }
     Ok(())
 }

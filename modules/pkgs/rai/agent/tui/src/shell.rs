@@ -147,7 +147,7 @@ fn target(text: &str) -> Option<String> {
 }
 
 fn interpreter(segment: &str) -> Option<String> {
-    segment.split_whitespace().find_map(|token| {
+    segment.split(|c: char| c.is_whitespace() || "()`=;{}".contains(c)).find_map(|token| {
         let base = unquote(token).rsplit('/').next()?;
         let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         INTERPRETERS

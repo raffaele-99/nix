@@ -1,8 +1,15 @@
+pub mod client;
+
 pub use rai_ai::{
-    DEFAULT_THINKING, Daybreak, EndpointRow, INHERIT, ModelInfo, OPENROUTER, Pin, ROUTING_API,
-    SubagentModel, routable,
+    AssistantMessage, Content, Daybreak, EndpointRow, INHERIT, ModelInfo, OPENROUTER, Pin, PiStop,
+    ROUTING_API, StopReason, SubagentModel, Thinking, TokenUsage, ToolCall, UsageCredits,
+    UsageInfo, UsageSnapshot, UsageSource, UsageWindow, percentiles, routable,
 };
-use rai_tree::{Generation, Node, NodeId, NodeSummary, SandboxMode};
+pub use rai_tree::{
+    BashResult, Body, ForkKind, Generation, GenerationState, Node, NodeId, NodeKind, NodeStatus,
+    NodeSummary, SandboxMode, SpawnRef, ToolResult, ToolState, ToolSummary, TurnPayload, UserBash,
+    UserPayload, context_percent, context_used, now_ms, one_line,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -26,12 +33,8 @@ pub enum Request {
     Submit {
         parent: Option<NodeId>,
         text: String,
-        sandbox: String,
-        model: String,
-        thinking: String,
-        daybreak: Option<Daybreak>,
-        #[serde(default)]
-        subagent_model: SubagentModel,
+        #[serde(flatten)]
+        launch: LaunchParams,
         #[serde(default)]
         reset: bool,
     },
@@ -39,12 +42,8 @@ pub enum Request {
         objective: Option<String>,
         parent: Option<NodeId>,
         generation: Option<String>,
-        sandbox: String,
-        model: String,
-        thinking: String,
-        daybreak: Option<Daybreak>,
-        #[serde(default)]
-        subagent_model: SubagentModel,
+        #[serde(flatten)]
+        launch: LaunchParams,
         limit: Option<f64>,
     },
     GoalLastLap { value: Option<bool> },
@@ -60,9 +59,20 @@ pub enum Request {
     },
     Dequeue { generation: String },
     Endpoints { model: String },
+    Usage { model: String },
     Pin { model: String, pin: Pin },
     RefreshPin { model: String },
     Complete { sandbox: String, prefix: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LaunchParams {
+    pub sandbox: String,
+    pub model: String,
+    pub thinking: Thinking,
+    pub daybreak: Option<Daybreak>,
+    #[serde(default)]
+    pub subagent_model: SubagentModel,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,15 +110,33 @@ pub struct Submitted {
     pub notice: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalPhase {
+    Running,
+    LastLap,
+    Handover,
+    Retrying,
+}
+
+impl GoalPhase {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            GoalPhase::Running => None,
+            GoalPhase::LastLap => Some("last lap"),
+            GoalPhase::Handover => Some("handover"),
+            GoalPhase::Retrying => Some("retrying"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GoalInfo {
     pub objective: String,
     pub lap: u32,
-    pub last_lap: bool,
     #[serde(default)]
     pub locked: bool,
-    pub handover: bool,
-    pub retrying: bool,
+    pub phase: GoalPhase,
     pub limit: Option<f64>,
 }
 
@@ -148,6 +176,7 @@ pub enum Response {
     Sandboxes(Vec<SandboxInfo>),
     Submitted(Submitted),
     Endpoints(EndpointList),
+    Usage(Option<UsageInfo>),
     PinCost(Option<CostChange>),
     Completions(Vec<Completion>),
     Dequeued(Vec<Queued>),
@@ -171,6 +200,9 @@ pub enum Event {
     GoalChanged {
         goal: Option<GoalInfo>,
         notice: Option<String>,
+    },
+    ModelsChanged {
+        models: Vec<ModelInfo>,
     },
     Resync,
 }

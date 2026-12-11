@@ -1,10 +1,8 @@
-use std::sync::Mutex;
-
 use async_trait::async_trait;
 use rai_agent::{
-    Outcome, RunContext, SANDBOX_GONE, ToolEnd, TurnEnd,
-    bash::MAX_BYTES,
+    Outcome, RunContext, SANDBOX_GONE, ToolEnd, ToolOutput,
     task::{Spawner, Task},
+    truncate,
 };
 use rai_tree::{Body, Node, NodeStatus, SpawnRef, ToolResult, UserPayload, new_id, now_ms};
 use tokio_util::sync::CancellationToken;
@@ -19,17 +17,6 @@ pub(crate) struct SubagentSpawner<'a> {
     pub launch: &'a Launch,
 }
 
-fn truncate(text: String) -> String {
-    if text.len() <= MAX_BYTES {
-        return text;
-    }
-    let mut end = MAX_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{TRUNCATED}", &text[..end])
-}
-
 impl SubagentSpawner<'_> {
     async fn report(&self, leaf: String) -> String {
         self.rt
@@ -37,15 +24,22 @@ impl SubagentSpawner<'_> {
             .await
             .ok()
             .flatten()
-            .and_then(|n| n.turn().map(|t| t.text()))
+            .and_then(|n| n.turn().map(|t| t.message.text()))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_default()
     }
 }
 
+fn failure(error: &str, report: &str) -> String {
+    match report.is_empty() {
+        true => format!("Subagent failed: {error}"),
+        false => format!("Subagent failed: {error}\n\nLast output:\n{report}"),
+    }
+}
+
 #[async_trait]
 impl Spawner for SubagentSpawner<'_> {
-    async fn spawn(&self, task: Task<'_>, cancel: CancellationToken) -> (ToolResult, ToolEnd) {
+    async fn spawn(&self, task: Task<'_>, cancel: CancellationToken) -> ToolOutput {
         let slots = self.rt.inner.subagent_slots.clone();
         let _permit = tokio::select! {
             permit = slots.acquire_owned() => match permit {
@@ -84,69 +78,48 @@ impl Spawner for SubagentSpawner<'_> {
             );
         }
 
-        let store = LocalStore {
-            rt: self.rt.clone(),
-            generation: None,
-            leaf: Mutex::new(id.clone()),
-        };
         let model = &self.launch.subagent;
+        let host = LocalStore {
+            rt: self.rt,
+            generation: None,
+            window: model.model.context_window,
+            spawner: None,
+        };
         let inner = &self.rt.inner;
         let (agent, system_prompt) = match task.fork {
             true => (&inner.forked, &inner.system_prompt),
             false => (&inner.subagent, &inner.subagent_system_prompt),
         };
-        let outcome = agent
-            .run(
-                RunContext {
-                    store: &store,
-                    sandbox: &*self.launch.sandbox,
-                    bridge: &self.rt.inner.bridge,
-                    model: &model.model,
-                    thinking: &model.thinking,
-                    system_prompt,
-                    pin: model.pin.as_deref(),
-                    daybreak: model.daybreak,
-                    cancel: &cancel,
-                    steer_pending: &|| false,
-                    turn_end: &|_| TurnEnd::Continue,
-                    goal: &|| false,
-                    goal_complete: &|| Err("No active goal for this generation."),
-                    spawner: None,
-                },
-                &id,
-            )
-            .await;
+        let ctx = RunContext {
+            host: &host,
+            sandbox: &*self.launch.sandbox,
+            bridge: &inner.bridge,
+            model,
+            system_prompt,
+            cancel: &cancel,
+        };
+        let end = agent.run(ctx, &id).await;
 
-        let report = self.report(store.leaf.into_inner().unwrap()).await;
-        let (content, is_error, end) = match outcome {
-            Outcome::Done | Outcome::Steered => {
-                let report = match report.is_empty() {
-                    true => EMPTY_REPORT.to_string(),
-                    false => report,
-                };
-                (report, false, ToolEnd::Done)
-            }
+        let report = self.report(end.leaf).await;
+        let (content, is_error, tool_end) = match &end.outcome {
+            Outcome::Done if report.is_empty() => (EMPTY_REPORT.to_string(), false, ToolEnd::Done),
+            Outcome::Done => (report, false, ToolEnd::Done),
             Outcome::Aborted => ("Subagent aborted".to_string(), true, ToolEnd::Aborted),
-            Outcome::TurnLimit => {
-                let e = format!("Turn limit of {} reached", agent.max_turns);
-                let content = match report.is_empty() {
-                    true => format!("Subagent failed: {e}"),
-                    false => format!("Subagent failed: {e}\n\nLast output:\n{report}"),
-                };
-                (content, true, ToolEnd::Done)
-            }
-            Outcome::Error(e) if e == SANDBOX_GONE => (e, true, ToolEnd::SandboxGone),
-            Outcome::Error(e) => {
-                let content = match report.is_empty() {
-                    true => format!("Subagent failed: {e}"),
-                    false => format!("Subagent failed: {e}\n\nLast output:\n{report}"),
-                };
-                (content, true, ToolEnd::Done)
-            }
+            Outcome::SandboxGone => (SANDBOX_GONE.to_string(), true, ToolEnd::SandboxGone),
+            other => (
+                failure(&other.error().unwrap_or_default(), &report),
+                true,
+                ToolEnd::Done,
+            ),
         };
 
-        let mut result = ToolResult::new(truncate(content), is_error);
+        let out = truncate::head(&content);
+        let content = match out.truncated {
+            true => format!("{}{TRUNCATED}", out.text),
+            false => content,
+        };
+        let mut result = ToolResult::new(content, is_error);
         result.subagent = Some(id);
-        (result, end)
+        (result, tool_end)
     }
 }

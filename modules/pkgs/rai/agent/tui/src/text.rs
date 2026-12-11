@@ -34,7 +34,7 @@ pub fn sanitize(input: &str) -> String {
                     chars.next();
                 }
             },
-            '\t' => out.push_str("    "),
+            '\t' => out.push_str(TAB),
             '\n' => out.push('\n'),
             c if c.is_control() => {}
             c => out.push(c),
@@ -43,58 +43,22 @@ pub fn sanitize(input: &str) -> String {
     out
 }
 
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut rows = vec![];
-    for line in text.split('\n') {
-        wrap_line(line, width, &mut rows);
-    }
-    rows
-}
+pub const TAB: &str = "    ";
 
-fn wrap_line(line: &str, width: usize, rows: &mut Vec<String>) {
-    let chars: Vec<(char, usize)> = line
-        .chars()
-        .map(|c| (c, c.width().unwrap_or(0)))
-        .collect();
-
-    if chars.is_empty() {
-        rows.push(String::new());
-        return;
-    }
-
-    let mut start = 0;
-    while start < chars.len() {
-        let mut w = 0;
-        let mut end = start;
-        let mut last_space = None;
-        while end < chars.len() && w + chars[end].1 <= width {
-            if chars[end].0 == ' ' {
-                last_space = Some(end);
-            }
-            w += chars[end].1;
-            end += 1;
-        }
-
-        if end >= chars.len() {
-            rows.push(chars[start..].iter().map(|(c, _)| c).collect());
-            return;
-        }
-
-        let split = match last_space {
-            Some(s) if s > start => s + 1,
-            _ if end == start => start + 1,
-            _ => end,
-        };
-
-        let row: String = chars[start..split].iter().map(|(c, _)| c).collect();
-        rows.push(row.trim_end_matches(' ').to_string());
-        start = split;
-    }
+pub fn char_width(c: char) -> usize {
+    c.width().unwrap_or(0)
 }
 
 pub fn width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+    s.chars().map(char_width).sum()
+}
+
+pub fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|s| width(&s.content)).sum()
+}
+
+pub fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -104,7 +68,7 @@ pub fn truncate(s: &str, max: usize) -> String {
     let mut out = String::new();
     let mut w = 0;
     for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
+        let cw = char_width(c);
         if w + cw + 1 > max {
             break;
         }
@@ -133,7 +97,7 @@ pub fn wrap_styled(spans: &[Span<'static>], width: usize) -> Vec<Line<'static>> 
     rows
 }
 
-fn group(chars: &[(char, Style)]) -> Line<'static> {
+pub fn group(chars: &[(char, Style)]) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = vec![];
     let mut text = String::new();
     let mut style = None;
@@ -163,7 +127,7 @@ fn wrap_chars(chars: &[(char, Style)], width: usize, rows: &mut Vec<Line<'static
         let mut end = start;
         let mut last_space = None;
         while end < chars.len() {
-            let cw = chars[end].0.width().unwrap_or(0);
+            let cw = char_width(chars[end].0);
             if w + cw > width {
                 break;
             }

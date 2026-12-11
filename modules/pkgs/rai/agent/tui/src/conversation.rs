@@ -1,9 +1,10 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     time::{Duration, Instant},
 };
 
-use rai_tree::{Block, Body, Node, NodeId, NodeStatus, StopReason, TurnPayload, UserBash};
+use rai_protocol::{Body, Content, Node, NodeId, NodeStatus, StopReason, TurnPayload, UserBash};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -13,7 +14,7 @@ use serde_json::Value;
 use crate::{
     markdown, shell,
     term::ansi,
-    text::{sanitize, wrap_styled},
+    text::{sanitize, truncate, width, wrap_styled},
     theme::*,
 };
 
@@ -28,14 +29,9 @@ pub fn fork_context_len(nodes: &[Node]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TaskProgress {
-    pub activity: String,
-}
-
 pub type TaskKey = (NodeId, String);
 
-pub type Tasks = HashMap<TaskKey, TaskProgress>;
+pub type Tasks = HashMap<TaskKey, String>;
 
 #[derive(Clone)]
 pub struct TaskCall {
@@ -59,7 +55,6 @@ pub struct Notice {
 }
 
 struct Cached {
-    node: Node,
     view: View,
     lead: bool,
     lines: Vec<String>,
@@ -75,18 +70,26 @@ struct Render<'a> {
 pub struct Conversation {
     pub nodes: Vec<Node>,
     loaded: Option<Option<NodeId>>,
-    cache: HashMap<NodeId, Cached>,
+    cache: RefCell<HashMap<NodeId, Cached>>,
     pub notices: Vec<Notice>,
 }
 
 impl Conversation {
     pub fn set(&mut self, cursor: Option<NodeId>, nodes: Vec<Node>) {
+        let old: HashMap<&NodeId, &Node> = self.nodes.iter().map(|n| (&n.id, n)).collect();
+        self.cache
+            .get_mut()
+            .retain(|id, _| nodes.iter().any(|n| &n.id == id && old.get(id) == Some(&n)));
         self.nodes = nodes;
         self.loaded = Some(cursor);
-        self.cache.retain(|id, _| self.nodes.iter().any(|n| &n.id == id));
     }
 
-    pub fn loading_for(&mut self, _cursor: Option<NodeId>) {
+    pub fn push(&mut self, node: Node) {
+        self.loaded = Some(Some(node.id.clone()));
+        self.nodes.push(node);
+    }
+
+    pub fn mark_loading(&mut self) {
         self.loaded = None;
     }
 
@@ -97,11 +100,16 @@ impl Conversation {
     pub fn update(&mut self, node: Node) {
         let frozen = fork_context_len(&self.nodes);
         if let Some(existing) = self.nodes[frozen..].iter_mut().find(|n| n.id == node.id) {
+            self.cache.get_mut().remove(&node.id);
             *existing = node;
         }
     }
 
-    pub fn spawned_by(&self) -> Option<&rai_tree::SpawnRef> {
+    pub fn clear_notices(&mut self) {
+        self.notices.clear();
+    }
+
+    pub fn spawned_by(&self) -> Option<&rai_protocol::SpawnRef> {
         self.nodes.iter().find_map(|n| n.spawned_by.as_ref())
     }
 
@@ -111,11 +119,11 @@ impl Conversation {
             let Some(t) = node.turn() else {
                 continue;
             };
-            for call in t.tool_calls().iter().filter(|c| c.name == TASK) {
-                let result = t.tool_results.get(call.id);
+            for call in t.message.tool_calls().filter(|c| c.name == TASK) {
+                let result = t.tool_results.get(&call.id);
                 calls.push(TaskCall {
                     turn_id: node.id.clone(),
-                    call_id: call.id.to_string(),
+                    call_id: call.id.clone(),
                     subagent: result.and_then(|r| r.subagent.clone()),
                     pending: result.is_none() && node.status.is_running(),
                 });
@@ -126,7 +134,7 @@ impl Conversation {
 
     pub fn last_message(&self) -> Option<String> {
         self.nodes.iter().rev().find_map(|n| match &n.body {
-            Body::Turn(t) => Some(t.text()).filter(|s| !s.trim().is_empty()),
+            Body::Turn(t) => Some(t.message.text()).filter(|s| !s.trim().is_empty()),
             Body::User(_) => None,
         })
     }
@@ -145,12 +153,13 @@ impl Conversation {
     }
 
     pub fn lines(
-        &mut self,
+        &self,
         view: View,
         started: &HashMap<String, Instant>,
         tasks: &Tasks,
     ) -> Vec<String> {
         let mut out: Vec<String> = vec![];
+        let mut cache = self.cache.borrow_mut();
         let mut notices = self.notices.iter().peekable();
         let push_notices = |out: &mut Vec<String>, at: usize, notices: &mut std::iter::Peekable<std::slice::Iter<Notice>>| {
             while let Some(n) = notices.next_if(|n| n.at <= at) {
@@ -172,12 +181,9 @@ impl Conversation {
             let lead = !out.is_empty();
             let live = has_running_tool(node)
                 && (view.expanded || node.user_bash().is_some() || has_running_task(node));
-            let hit = self.cache.get(&node.id).filter(|c| {
-                !live
-                    && c.view == view
-                    && c.lead == lead
-                    && c.node == *node
-            });
+            let hit = cache
+                .get(&node.id)
+                .filter(|c| !live && c.view == view && c.lead == lead);
             match hit {
                 Some(c) => out.extend(c.lines.iter().cloned()),
                 None => {
@@ -191,10 +197,9 @@ impl Conversation {
                         .map(|l| ansi(l, view.width))
                         .collect();
                     out.extend(lines.iter().cloned());
-                    self.cache.insert(
+                    cache.insert(
                         node.id.clone(),
                         Cached {
-                            node: node.clone(),
                             view,
                             lead,
                             lines,
@@ -215,9 +220,9 @@ fn has_running_tool(node: &Node) -> bool {
 
 fn has_running_task(node: &Node) -> bool {
     node.turn().is_some_and(|t| {
-        t.tool_calls()
-            .iter()
-            .any(|c| c.name == TASK && !t.tool_results.contains_key(c.id))
+        t.message
+            .tool_calls()
+            .any(|c| c.name == TASK && !t.tool_results.contains_key(&c.id))
     })
 }
 
@@ -226,14 +231,14 @@ pub fn running_tool(node: &Node) -> Option<String> {
         return None;
     }
     let t = node.turn()?;
-    t.tool_calls()
-        .iter()
-        .find(|c| !t.tool_results.contains_key(c.id))
-        .map(|c| c.id.to_string())
+    t.message
+        .tool_calls()
+        .find(|c| !t.tool_results.contains_key(&c.id))
+        .map(|c| c.id.clone())
 }
 
 fn padded(spans: Vec<Span<'static>>, width: usize, bg: Option<Color>) -> Line<'static> {
-    let used: usize = spans.iter().map(|s| crate::text::width(&s.content)).sum();
+    let used = crate::text::spans_width(&spans);
     let mut all = vec![Span::raw(" ")];
     all.extend(spans);
     if bg.is_some() {
@@ -309,11 +314,11 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
     let inner = view.width.saturating_sub(2).max(1);
     let mut out = vec![];
     let mut need_spacer = true;
-    let blocks = t.message.blocks();
+    let blocks = &t.message.content;
     let mut i = 0;
     while i < blocks.len() {
         match &blocks[i] {
-            Block::Text(text) => {
+            Content::Text { text, .. } => {
                 i += 1;
                 let text = text.trim();
                 if text.is_empty() {
@@ -325,9 +330,14 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
                 }
                 out.extend(block(markdown::render(text, inner, fg(TEXT)), view.width, None));
             }
-            Block::Thinking { .. } => {
+            Content::Thinking { .. } => {
                 let mut run = vec![];
-                while let Some(Block::Thinking { text, redacted }) = blocks.get(i) {
+                while let Some(Content::Thinking {
+                    thinking: text,
+                    redacted,
+                    ..
+                }) = blocks.get(i)
+                {
                     if !text.trim().is_empty() {
                         run.push(text.trim());
                     } else if *redacted {
@@ -349,19 +359,23 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
                 }
                 need_spacer = true;
             }
-            Block::ToolCall(call) => {
+            Content::Other(_) => i += 1,
+            Content::ToolCall(call) => {
                 i += 1;
                 let streaming = node.status == NodeStatus::Streaming && i == blocks.len();
                 let task = (call.name == TASK).then(|| TaskBox {
-                    progress: ctx.tasks.get(&(node.id.clone(), call.id.to_string())),
+                    activity: ctx
+                        .tasks
+                        .get(&(node.id.clone(), call.id.clone()))
+                        .map(String::as_str),
                 });
                 out.push(Line::default());
                 out.extend(tool_box(
                     node,
                     t,
-                    call.id,
-                    call.name,
-                    call.arguments,
+                    &call.id,
+                    &call.name,
+                    &call.arguments,
                     streaming,
                     task,
                     ctx,
@@ -370,7 +384,7 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
         }
     }
 
-    let has_tools = !t.tool_calls().is_empty();
+    let has_tools = t.message.tool_calls().next().is_some();
     let error_line = |out: &mut Vec<Line<'static>>, text: String| {
         out.push(Line::default());
         for row in wrap_styled(&[Span::styled(sanitize(&text), fg(ERROR))], inner) {
@@ -403,7 +417,7 @@ pub fn duration(ms: u64) -> String {
 }
 
 struct TaskBox<'a> {
-    progress: Option<&'a TaskProgress>,
+    activity: Option<&'a str>,
 }
 
 fn tool_title(
@@ -483,18 +497,17 @@ fn tool_box(
     if let Some(task) = &task {
         let running = result.is_none() && node.status == NodeStatus::RunningTools;
         if running {
-            let status = match task.progress {
-                Some(p) if !p.activity.is_empty() => format!(" {}", sanitize(&p.activity)),
+            let status = match task.activity {
+                Some(activity) if !activity.is_empty() => format!(" {}", sanitize(activity)),
                 _ => " starting…".to_string(),
             };
+            let spinner = crate::ui::spinner();
+            let room = inner.saturating_sub(width(spinner));
             rows.push(Line::default());
-            rows.extend(wrap_styled(
-                &[
-                    Span::styled(crate::ui::spinner(), fg(ACCENT)),
-                    Span::styled(status, fg(MUTED)),
-                ],
-                inner,
-            ));
+            rows.push(Line::from(vec![
+                Span::styled(spinner, fg(ACCENT)),
+                Span::styled(truncate(&status, room), fg(MUTED)),
+            ]));
         }
     }
 

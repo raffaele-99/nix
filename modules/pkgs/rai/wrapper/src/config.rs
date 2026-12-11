@@ -1,10 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     path::{Component, Path, PathBuf},
     process::Command,
 };
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -37,14 +38,11 @@ struct UserConfig {
 }
 
 impl SandboxConfig {
-    pub fn load(
-        global: &Path,
-        project: Option<(&Path, SandboxConfig)>,
-    ) -> Result<Self, String> {
+    pub fn load(global: &Path, project: Option<(&Path, SandboxConfig)>) -> Result<Self> {
         let raw = fs::read_to_string(global)
-            .map_err(|e| format!("Failed to read {}: {e}", global.display()))?;
-        let UserConfig { mut sandbox } =
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid {}: {e}", global.display()))?;
+            .with_context(|| format!("Failed to read {}", global.display()))?;
+        let UserConfig { mut sandbox } = serde_json::from_str(&raw)
+            .with_context(|| format!("Invalid {}", global.display()))?;
         sandbox.resolve(global)?;
         if let Some((path, mut overrides)) = project {
             overrides.resolve(path)?;
@@ -55,23 +53,22 @@ impl SandboxConfig {
         }
         for mount in &sandbox.mounts {
             let meta = fs::metadata(&mount.source)
-                .map_err(|e| format!("Sandbox mount {}: {e}", mount.source.display()))?;
+                .with_context(|| format!("Sandbox mount {}", mount.source.display()))?;
             if !meta.is_file() && !meta.is_dir() {
-                return Err(format!(
+                bail!(
                     "Sandbox mount {} must be a file or directory",
                     mount.source.display()
-                ));
+                );
             }
         }
         Ok(sandbox)
     }
 
-    fn resolve(&mut self, config: &Path) -> Result<(), String> {
-        let invalid = |msg: String| format!("Invalid {}: {msg}", config.display());
+    fn resolve(&mut self, config: &Path) -> Result<()> {
         let mut targets = BTreeSet::new();
         for mount in &mut self.mounts {
             if mount.source.as_os_str().is_empty() {
-                return Err(invalid("empty sandbox mount source".into()));
+                bail!("Invalid {}: empty sandbox mount source", config.display());
             }
             mount.source = config
                 .parent()
@@ -82,23 +79,26 @@ impl SandboxConfig {
                 || mount.target == Path::new("/")
                 || mount.target.components().any(|c| c == Component::ParentDir)
             {
-                return Err(invalid(format!(
-                    "sandbox mount target must be absolute, not /, and contain no '..': {}",
+                bail!(
+                    "Invalid {}: sandbox mount target must be absolute, not /, and contain no '..': {}",
+                    config.display(),
                     mount.target.display()
-                )));
+                );
             }
             if !targets.insert(&mount.target) {
-                return Err(invalid(format!(
-                    "duplicate sandbox mount target {}",
+                bail!(
+                    "Invalid {}: duplicate sandbox mount target {}",
+                    config.display(),
                     mount.target.display()
-                )));
+                );
             }
         }
         for (key, value) in &self.env {
             if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
-                return Err(invalid(format!(
-                    "invalid sandbox environment entry {key:?}"
-                )));
+                bail!(
+                    "Invalid {}: invalid sandbox environment entry {key:?}",
+                    config.display()
+                );
             }
         }
         Ok(())
@@ -130,20 +130,6 @@ impl SandboxConfig {
     }
 }
 
-pub fn path() -> Result<PathBuf, String> {
-    let base = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => env::home_dir()
-            .ok_or("Could not find home directory")?
-            .join(".config"),
-    };
-    let path = base.join("rai").join("config.json");
-    if !path.is_file() {
-        return Err(format!("{} does not exist", path.display()));
-    }
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,10 +143,15 @@ mod tests {
         fs::create_dir(&project_dir).unwrap();
         fs::write(project_dir.join("tool,linux"), "").unwrap();
         let global = dir.path().join("config.json");
-        fs::write(&global, json!({"defaultModel":"x/y", "sandbox": {
-            "mounts": [{"source":".", "target":"/inputs"}, {"source":"old", "target":"/opt/rai/bin/tool"}],
-            "env": {"GLOBAL":"yes", "URL":"old"}
-        }}).to_string()).unwrap();
+        fs::write(
+            &global,
+            json!({"defaultModel":"x/y", "sandbox": {
+                "mounts": [{"source":".", "target":"/inputs"}, {"source":"old", "target":"/opt/rai/bin/tool"}],
+                "env": {"GLOBAL":"yes", "URL":"old"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
         let project = project_dir.join("rai-config.json");
         fs::write(
             &project,

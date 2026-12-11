@@ -1,66 +1,47 @@
-use crate::{project_config::AGENTS_FILE, workspace::Profile};
+use crate::{
+    project_config::AGENTS_FILE,
+    workspace::{Profile, Workspace},
+};
 
-pub fn system_prompt(profile: Profile, cwd: bool, agents_md: Option<&str>) -> String {
-    if profile == Profile::Bare {
-        return String::from("You are a technical assistant.");
-    }
-
+pub fn system_prompt(workspace: &Workspace, role: Role, agents_md: Option<&str>) -> String {
     let date = format!(
         "Current date: {}",
         chrono::Local::now().format("%A, %B %-d, %Y")
     );
 
-    if profile == Profile::Search {
-        return format!(
-            "You are a technical research assistant that searches the web to \
-            provide information.\n\n{date}"
-        );
-    }
+    let intro = match (workspace.profile, role) {
+        (Profile::Bare, _) => return String::from("You are a technical assistant."),
+        (Profile::Search, _) => {
+            return format!(
+                "You are a technical research assistant that searches the web to \
+                provide information.\n\n{date}"
+            );
+        }
+        (Profile::Standard, Role::Main) => {
+            "You are a pragmatic, task-oriented terminal agent. You focus solely on completing \
+            the user's requests."
+        }
+        (Profile::Standard, Role::Subagent) => {
+            "You are a pragmatic, task-oriented terminal agent working as a subagent. You cannot \
+            ask questions or see the delegating conversation. Unless stated otherwise, reply \
+            with a single paragraph upon completion."
+        }
+    };
 
-    let guidelines = bullets(guidelines(cwd, Role::Main));
+    let guidelines = guidelines(workspace.cwd.is_some(), role)
+        .iter()
+        .map(|g| format!("- {g}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let context = agents_md.map(project_context).unwrap_or_default();
 
-    format!(
-        "You are a pragmatic, task-oriented terminal agent. You focus solely on completing \
-        the user's requests.\n\nGuidelines:\n{guidelines}\n\n{context}{date}"
-    )
-}
-
-pub fn subagent_system_prompt(
-    profile: Profile,
-    cwd: bool,
-    agents_md: Option<&str>,
-) -> String {
-    if profile != Profile::Standard {
-        return system_prompt(profile, cwd, agents_md);
-    }
-
-    let date = format!(
-        "Current date: {}",
-        chrono::Local::now().format("%A, %B %-d, %Y")
-    );
-    let guidelines = bullets(guidelines(cwd, Role::Subagent));
-    let context = agents_md.map(project_context).unwrap_or_default();
-
-    format!(
-        "You are a pragmatic, task-oriented terminal agent working as a subagent. You cannot ask \
-        questions or see the delegating conversation. Unless stated otherwise, reply with a \
-        single paragraph upon completion.\n\nGuidelines:\n{guidelines}\n\n{context}{date}"
-    )
+    format!("{intro}\n\nGuidelines:\n{guidelines}\n\n{context}{date}")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub enum Role {
     Main,
     Subagent,
-}
-
-fn bullets(lines: Vec<String>) -> String {
-    lines
-        .into_iter()
-        .map(|g| format!("- {g}"))
-        .collect::<Vec<String>>()
-        .join("\n")
 }
 
 fn project_context(contents: &str) -> String {
@@ -71,8 +52,8 @@ fn project_context(contents: &str) -> String {
     )
 }
 
-fn guidelines(cwd: bool, role: Role) -> Vec<String> {
-    let mut guidelines: Vec<&'static str> = vec![
+fn guidelines(cwd: bool, role: Role) -> Vec<&'static str> {
+    let mut guidelines = vec![
         "Avoid recalling information about source available software and \
         instead answer definitively by cloning the source to /tmp and referring to it",
         "`uv` is available for Python packages",
@@ -100,5 +81,5 @@ fn guidelines(cwd: bool, role: Role) -> Vec<String> {
         );
     }
 
-    guidelines.into_iter().map(String::from).collect()
+    guidelines
 }

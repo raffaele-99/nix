@@ -5,7 +5,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use rai_tools::TIMEOUT_PREFIX;
 use tokio_util::sync::CancellationToken;
 
 const MAX_BUFFERED: usize = 512 * 1024;
@@ -16,10 +15,10 @@ pub struct ExecRequest {
     pub timeout: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum ExecStatus {
     Exited(i32),
-    TimedOut(String),
+    TimedOut(f64),
     Aborted,
     Error(String),
     Gone,
@@ -126,7 +125,9 @@ impl DockerSandbox {
                         self.container.as_str(),
                         "bash",
                         "-c",
-                        &format!("kill -KILL -- -{pid} 2>/dev/null; kill -KILL {pid} 2>/dev/null"),
+                        &format!(
+                            "kill -KILL -- -{pid} 2>/dev/null; kill -KILL {pid} 2>/dev/null"
+                        ),
                     ])
                     .output()
                     .await;
@@ -219,10 +220,7 @@ os.execvp(sys.argv[2], sys.argv[2:])";
                     _ = tokio::time::sleep(timeout) => {
                         self.kill_group(&pidfile).await;
                         let _ = tokio::time::timeout(Duration::from_secs(5), output).await;
-                        ExecStatus::TimedOut(format!(
-                            "{TIMEOUT_PREFIX} after {}s",
-                            timeout.as_secs_f64()
-                        ))
+                        ExecStatus::TimedOut(timeout.as_secs_f64())
                     }
                     result = &mut output => return finish(result, buf),
                 }
@@ -244,7 +242,7 @@ os.execvp(sys.argv[2], sys.argv[2:])";
     }
 }
 
-pub const NO_SANDBOX: &str = "This workspace has no sandbox";
+const NO_SANDBOX: &str = "This workspace has no sandbox";
 
 pub struct NullSandbox;
 
@@ -252,22 +250,5 @@ pub struct NullSandbox;
 impl Sandbox for NullSandbox {
     async fn exec(&self, _req: ExecRequest, _cancel: CancellationToken) -> ExecOutput {
         TailBuffer::default().finish(ExecStatus::Error(NO_SANDBOX.to_string()))
-    }
-}
-
-pub struct StubSandbox {
-    pub respond: Box<dyn Fn(&ExecRequest) -> (String, i32) + Send + Sync>,
-}
-
-#[async_trait]
-impl Sandbox for StubSandbox {
-    async fn exec(&self, req: ExecRequest, cancel: CancellationToken) -> ExecOutput {
-        if cancel.is_cancelled() {
-            return TailBuffer::default().finish(ExecStatus::Aborted);
-        }
-        let (out, code) = (self.respond)(&req);
-        let mut buf = TailBuffer::default();
-        buf.push(out.as_bytes());
-        buf.finish(ExecStatus::Exited(code))
     }
 }

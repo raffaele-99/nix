@@ -1,11 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use rai_protocol::{
     ClientMsg, EndpointList, Event, ExchangeView, Hello, Request, Response, ServerMsg, read_msg,
@@ -16,17 +9,17 @@ use tokio::{
     io::BufReader,
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{Notify, broadcast::error::RecvError, mpsc},
+    sync::{broadcast::error::RecvError, mpsc},
+    task::JoinSet,
 };
 
-use crate::{ConnId, LaunchParams, Runtime};
+use crate::{ConnId, Runtime};
 
 const SEARCH_LIMIT: usize = 500;
 
 pub async fn serve(rt: Runtime, listener: UnixListener, idle_timeout: Duration) {
-    let clients = Arc::new(AtomicUsize::new(0));
-    let next_conn = AtomicU64::new(0);
-    let disconnected = Arc::new(Notify::new());
+    let mut conns = JoinSet::new();
+    let mut next_conn: ConnId = 0;
     let mut connected_once = false;
 
     let mut term = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
@@ -41,20 +34,12 @@ pub async fn serve(rt: Runtime, listener: UnixListener, idle_timeout: Duration) 
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     connected_once = true;
-                    clients.fetch_add(1, Ordering::SeqCst);
-                    let conn = next_conn.fetch_add(1, Ordering::SeqCst);
-                    let rt = rt.clone();
-                    let clients = clients.clone();
-                    let disconnected = disconnected.clone();
-                    tokio::spawn(async move {
-                        handle_connection(rt, stream, conn).await;
-                        clients.fetch_sub(1, Ordering::SeqCst);
-                        disconnected.notify_one();
-                    });
+                    conns.spawn(handle_connection(rt.clone(), stream, next_conn));
+                    next_conn += 1;
                 }
                 Err(e) => eprintln!("accept failed: {e}"),
             },
-            _ = disconnected.notified() => {}
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             _ = rt.generation_finished() => {}
             _ = &mut idle, if !connected_once => {
                 eprintln!("no client connected, shutting down");
@@ -65,7 +50,7 @@ pub async fn serve(rt: Runtime, listener: UnixListener, idle_timeout: Duration) 
             _ = hup.recv() => break,
         }
 
-        if connected_once && clients.load(Ordering::SeqCst) == 0 && rt.running() == 0 {
+        if connected_once && conns.is_empty() && rt.running() == 0 {
             eprintln!("no clients and no running generations, shutting down");
             break;
         }
@@ -184,80 +169,55 @@ async fn handle_request(rt: &Runtime, conn: ConnId, request: Request) -> Result<
             let hits = rt.read(move |s| s.search(&query, SEARCH_LIMIT)).await?;
             Ok(Response::Summaries(summaries(hits)))
         }
-        Request::Attach { session } => Ok(Response::Sandboxes(rt.attach(conn, session).await?)),
+        Request::Attach { session } => Ok(Response::Sandboxes(rt.attach(conn, session)?)),
         Request::Submit {
             parent,
             text,
-            sandbox,
-            model,
-            thinking,
-            daybreak,
-            subagent_model,
+            launch,
             reset,
         } => Ok(Response::Submitted(
-            rt.submit(
-                conn,
-                parent,
-                text,
-                LaunchParams {
-                    sandbox,
-                    model,
-                    thinking,
-                    daybreak,
-                    subagent_model,
-                },
-                reset,
-            )
-            .await?,
+            rt.submit(conn, parent, text, launch, reset).await?,
         )),
         Request::GoalStart {
             objective,
             parent,
             generation,
-            sandbox,
-            model,
-            thinking,
-            daybreak,
-            subagent_model,
+            launch,
             limit,
-        } => {
-            let params = LaunchParams {
-                sandbox,
-                model,
-                thinking,
-                daybreak,
-                subagent_model,
-            };
-            rt.goal_start(conn, objective, parent, generation, params, limit)
-                .await
+        } => Ok(
+            match rt
+                .goal_start(conn, objective, parent, generation, launch, limit)
+                .await?
+            {
+                Some(submitted) => Response::Submitted(submitted),
+                None => Response::Ok,
+            },
+        ),
+        Request::GoalLastLap { value } => rt.goal_last_lap(value).map(|()| Response::Ok),
+        Request::GoalLimit { limit } => rt.goal_limit(limit).map(|()| Response::Ok),
+        Request::GoalLock => {
+            rt.toggle_goal_lock();
+            Ok(Response::Ok)
         }
-        Request::GoalLastLap { value } => rt.goal_last_lap(value),
-        Request::GoalLimit { limit } => rt.goal_limit(limit),
-        Request::GoalHandover => rt.goal_handover(),
-        Request::GoalLock => Ok(rt.toggle_goal_lock()),
-        Request::GoalCancel => rt.goal_cancel(),
+        Request::GoalHandover => rt.goal_handover().map(|()| Response::Ok),
+        Request::GoalCancel => rt.goal_cancel().map(|()| Response::Ok),
         Request::Abort { generation } => Ok(Response::Dequeued(rt.abort(&generation)?)),
         Request::Queue {
             generation,
             kind,
             text,
-        } => {
-            rt.queue(&generation, kind, text)?;
-            Ok(Response::Ok)
-        }
+        } => rt.queue(&generation, kind, text).map(|()| Response::Ok),
         Request::Dequeue { generation } => Ok(Response::Dequeued(rt.dequeue(&generation)?)),
         Request::Endpoints { model } => Ok(Response::Endpoints(EndpointList {
             rows: rt.endpoints(&model).await?,
             model,
         })),
-        Request::Pin { model, pin } => {
-            rt.pin(model, pin)?;
-            Ok(Response::Ok)
-        }
+        Request::Usage { model } => Ok(Response::Usage(rt.usage(&model).await)),
+        Request::Pin { model, pin } => rt.pin(model, pin).map(|()| Response::Ok),
         Request::RefreshPin { model } => Ok(Response::PinCost(rt.refresh_pin(&model).await)),
-        Request::Complete { sandbox, prefix } => {
-            Ok(Response::Completions(rt.complete(conn, &sandbox, &prefix).await?))
-        }
+        Request::Complete { sandbox, prefix } => Ok(Response::Completions(
+            rt.complete(conn, &sandbox, &prefix).await?,
+        )),
     }
 }
 

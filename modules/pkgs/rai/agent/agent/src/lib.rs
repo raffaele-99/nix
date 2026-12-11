@@ -1,6 +1,7 @@
 pub mod bash;
 pub mod goal;
 pub mod task;
+pub mod truncate;
 pub mod web_search;
 
 use std::{
@@ -11,33 +12,58 @@ use std::{
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
 use rai_ai::{
-    AssistantMessage, Bridge, Daybreak, ModelInfo, StopReason, StreamEvent, StreamRequest, Tool,
+    AssistantMessage, Bridge, Daybreak, ModelInfo, PiStop, StopReason, StreamEvent, StreamRequest,
+    Thinking, Tool,
 };
 use rai_sandbox::Sandbox;
 use rai_tree::{
-    ABORTED_RESULT, Body, Node, NodeStatus, ToolResult, TurnPayload, new_id, now_ms,
+    ABORTED_RESULT, Body, Node, NodeId, NodeStatus, ToolResult, TurnPayload, new_id, now_ms,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const ABORT_GRACE: Duration = Duration::from_secs(10);
 
+pub const SANDBOX_GONE: &str = "sandbox exited";
+
 #[async_trait]
-pub trait TurnStore: Send + Sync {
+pub trait Host: Send + Sync {
     async fn path(&self, leaf: &str) -> Result<Vec<Node>, String>;
     async fn insert_turn(&self, node: &Node) -> Result<(), String>;
     async fn update_turn(&self, node: &Node) -> Result<(), String>;
     fn publish_turn(&self, node: &Node);
+    fn steer_pending(&self) -> bool;
+    fn turn_end(&self, node: &Node) -> TurnEnd;
+    fn goal_active(&self) -> bool;
+    fn goal_complete(&self) -> Result<(), &'static str>;
+    fn spawner(&self) -> Option<&dyn task::Spawner>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Done,
-    Steered,
-    TurnLimit,
+    TurnLimit(usize),
     Aborted,
+    SandboxGone,
     Error(String),
+}
+
+impl Outcome {
+    pub fn error(&self) -> Option<String> {
+        match self {
+            Outcome::Done | Outcome::Aborted => None,
+            Outcome::TurnLimit(turns) => Some(format!("Turn limit of {turns} reached")),
+            Outcome::SandboxGone => Some(SANDBOX_GONE.to_string()),
+            Outcome::Error(e) => Some(e.clone()),
+        }
+    }
+}
+
+pub struct RunEnd {
+    pub outcome: Outcome,
+    pub leaf: NodeId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +72,24 @@ pub enum TurnEnd {
     Stop,
 }
 
-pub const SANDBOX_GONE: &str = "sandbox exited";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ToolEnd {
     Done,
     Aborted,
     SandboxGone,
+}
+
+pub type ToolOutput = (ToolResult, ToolEnd);
+
+fn parse_args<T: DeserializeOwned>(args: &Value) -> Result<T, ToolResult> {
+    if let Value::String(raw) = args {
+        return Err(ToolResult::new(
+            format!("Invalid JSON arguments: {raw}"),
+            true,
+        ));
+    }
+    serde_json::from_value(args.clone())
+        .map_err(|e| ToolResult::new(format!("Invalid arguments: {e}"), true))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,6 +118,14 @@ impl Tools {
     }
 }
 
+#[derive(Clone)]
+pub struct ModelLaunch {
+    pub model: ModelInfo,
+    pub thinking: Thinking,
+    pub pin: Option<String>,
+    pub daybreak: Option<Daybreak>,
+}
+
 pub struct Agent {
     pub max_turns: usize,
     pub tools: Tools,
@@ -88,20 +133,12 @@ pub struct Agent {
 
 #[derive(Clone, Copy)]
 pub struct RunContext<'a> {
-    pub store: &'a dyn TurnStore,
+    pub host: &'a dyn Host,
     pub sandbox: &'a dyn Sandbox,
     pub bridge: &'a Bridge,
-    pub model: &'a ModelInfo,
-    pub thinking: &'a str,
+    pub model: &'a ModelLaunch,
     pub system_prompt: &'a str,
-    pub pin: Option<&'a str>,
-    pub daybreak: Option<Daybreak>,
     pub cancel: &'a CancellationToken,
-    pub steer_pending: &'a (dyn Fn() -> bool + Sync),
-    pub turn_end: &'a (dyn Fn(&Node) -> TurnEnd + Sync),
-    pub goal: &'a (dyn Fn() -> bool + Sync),
-    pub goal_complete: &'a (dyn Fn() -> Result<(), &'static str> + Sync),
-    pub spawner: Option<&'a dyn task::Spawner>,
 }
 
 struct Call {
@@ -117,7 +154,7 @@ enum StreamEnd {
     Error(String),
 }
 
-pub fn build_messages(path: &[Node]) -> Vec<Value> {
+fn build_messages(path: &[Node]) -> Vec<Value> {
     let mut messages = vec![];
     for node in path {
         match &node.body {
@@ -137,9 +174,9 @@ pub fn build_messages(path: &[Node]) -> Vec<Value> {
                 if !t.message.is_replayable() {
                     continue;
                 }
-                messages.push(t.message.0.clone());
-                for call in t.tool_calls() {
-                    let (content, is_error) = match t.tool_results.get(call.id) {
+                messages.push(json!(t.message));
+                for call in t.message.tool_calls() {
+                    let (content, is_error) = match t.tool_results.get(&call.id) {
                         Some(r) => (r.content.as_str(), r.is_error),
                         None => (ABORTED_RESULT, true),
                     };
@@ -162,38 +199,47 @@ fn turn(node: &mut Node) -> &mut TurnPayload {
     node.turn_mut().expect("turn node")
 }
 
+async fn end(host: &dyn Host, node: &mut Node, outcome: Outcome) -> Result<Outcome, String> {
+    let (status, stop) = match outcome {
+        Outcome::Aborted => (NodeStatus::Aborted, StopReason::Aborted),
+        _ => (NodeStatus::Error, StopReason::Error),
+    };
+    node.status = status;
+    node.stop_reason = Some(stop);
+    let t = turn(node);
+    t.fill_missing_results();
+    if let Some(error) = outcome.error() {
+        t.error = Some(error);
+    }
+    host.update_turn(node).await?;
+    Ok(outcome)
+}
+
 impl Agent {
-    pub async fn run(&self, ctx: RunContext<'_>, user_id: &str) -> Outcome {
-        match self.run_inner(&ctx, user_id).await {
-            Ok(outcome) => outcome,
-            Err(e) => Outcome::Error(e),
-        }
+    pub async fn run(&self, ctx: RunContext<'_>, user_id: &str) -> RunEnd {
+        let mut leaf = user_id.to_string();
+        let outcome = self
+            .run_inner(&ctx, &mut leaf)
+            .await
+            .unwrap_or_else(Outcome::Error);
+        RunEnd { outcome, leaf }
     }
 
-    async fn run_inner(&self, ctx: &RunContext<'_>, user_id: &str) -> Result<Outcome, String> {
+    async fn run_inner(&self, ctx: &RunContext<'_>, leaf: &mut NodeId) -> Result<Outcome, String> {
         let RunContext {
-            store,
+            host,
             model,
-            thinking,
             system_prompt,
             cancel,
-            steer_pending,
-            turn_end,
-            goal,
             ..
         } = *ctx;
-        let mut leaf = user_id.to_string();
-        let mut turns = 0usize;
 
-        loop {
-            if turns >= self.max_turns {
-                return Ok(Outcome::TurnLimit);
-            }
+        for _ in 0..self.max_turns {
             if cancel.is_cancelled() {
                 return Ok(Outcome::Aborted);
             }
 
-            let path = store.path(&leaf).await?;
+            let path = host.path(leaf).await?;
             let (Some(root), Some(last)) = (path.first(), path.last()) else {
                 return Err(format!("node {leaf} not found"));
             };
@@ -203,14 +249,14 @@ impl Agent {
             let context = json!({
                 "systemPrompt": system_prompt,
                 "messages": build_messages(&path),
-                "tools": self.tools.definitions(goal()),
+                "tools": self.tools.definitions(host.goal_active()),
             });
 
             let mut node = Node {
                 id: new_id(),
                 parent_id: Some(leaf.clone()),
                 body: Body::Turn(TurnPayload {
-                    message: AssistantMessage::pending(model, thinking, now_ms()),
+                    message: AssistantMessage::pending(&model.model, model.thinking, now_ms()),
                     tool_results: Default::default(),
                     error: None,
                 }),
@@ -221,51 +267,45 @@ impl Agent {
                 created_at: now_ms(),
                 spawned_by: None,
             };
-            store.insert_turn(&node).await?;
+            host.insert_turn(&node).await?;
+            *leaf = node.id.clone();
 
-            let stop = match self.stream_turn(ctx, context, &session_id, &mut node).await? {
+            let stop = match self
+                .stream_turn(ctx, context, &session_id, &mut node)
+                .await?
+            {
                 StreamEnd::Finished(stop) => stop,
-                StreamEnd::Aborted => {
-                    finalize(&mut node, NodeStatus::Aborted, StopReason::Aborted, None);
-                    store.update_turn(&node).await?;
-                    return Ok(Outcome::Aborted);
-                }
-                StreamEnd::Error(e) => {
-                    finalize(&mut node, NodeStatus::Error, StopReason::Error, Some(e.clone()));
-                    store.update_turn(&node).await?;
-                    return Ok(Outcome::Error(e));
-                }
+                StreamEnd::Aborted => return end(host, &mut node, Outcome::Aborted).await,
+                StreamEnd::Error(e) => return end(host, &mut node, Outcome::Error(e)).await,
             };
 
             let calls: Vec<Call> = turn(&mut node)
+                .message
                 .tool_calls()
-                .iter()
                 .map(|c| Call {
-                    id: c.id.to_string(),
-                    name: c.name.to_string(),
+                    id: c.id.clone(),
+                    name: c.name.clone(),
                     arguments: c.arguments.clone(),
-                    error: c.error.map(str::to_string),
+                    error: c.arguments_error.clone(),
                 })
                 .collect();
 
             if calls.is_empty() {
                 node.status = NodeStatus::Complete;
                 node.stop_reason = Some(stop);
-                store.update_turn(&node).await?;
-                turn_end(&node);
+                host.update_turn(&node).await?;
+                host.turn_end(&node);
                 return Ok(Outcome::Done);
             }
 
             node.status = NodeStatus::RunningTools;
             node.stop_reason = Some(StopReason::ToolUse);
-            store.update_turn(&node).await?;
+            host.update_turn(&node).await?;
 
             let mut rest = calls.as_slice();
             while !rest.is_empty() {
                 if cancel.is_cancelled() {
-                    finalize(&mut node, NodeStatus::Aborted, StopReason::Aborted, None);
-                    store.update_turn(&node).await?;
-                    return Ok(Outcome::Aborted);
+                    return end(host, &mut node, Outcome::Aborted).await;
                 }
 
                 let len = match rest[0].name == task::NAME {
@@ -277,38 +317,21 @@ impl Agent {
 
                 match self.run_batch(ctx, &mut node, batch).await? {
                     ToolEnd::Done => {}
-                    ToolEnd::Aborted => {
-                        finalize(&mut node, NodeStatus::Aborted, StopReason::Aborted, None);
-                        store.update_turn(&node).await?;
-                        return Ok(Outcome::Aborted);
-                    }
+                    ToolEnd::Aborted => return end(host, &mut node, Outcome::Aborted).await,
                     ToolEnd::SandboxGone => {
-                        let error = SANDBOX_GONE.to_string();
-                        finalize(
-                            &mut node,
-                            NodeStatus::Error,
-                            StopReason::Error,
-                            Some(error.clone()),
-                        );
-                        store.update_turn(&node).await?;
-                        return Ok(Outcome::Error(error));
+                        return end(host, &mut node, Outcome::SandboxGone).await;
                     }
                 }
             }
 
             node.status = NodeStatus::Complete;
-            store.update_turn(&node).await?;
+            host.update_turn(&node).await?;
 
-            if turn_end(&node) == TurnEnd::Stop {
+            if host.turn_end(&node) == TurnEnd::Stop || host.steer_pending() {
                 return Ok(Outcome::Done);
             }
-            if steer_pending() {
-                return Ok(Outcome::Steered);
-            }
-
-            leaf = node.id.clone();
-            turns += 1;
         }
+        Ok(Outcome::TurnLimit(self.max_turns))
     }
 
     async fn stream_turn(
@@ -319,29 +342,26 @@ impl Agent {
         node: &mut Node,
     ) -> Result<StreamEnd, String> {
         let RunContext {
-            store,
+            host,
             bridge,
             model,
-            thinking,
-            pin,
-            daybreak,
             cancel,
             ..
         } = *ctx;
 
-        let key = model.key();
+        let key = model.model.key();
         let request = StreamRequest {
             model: &key,
             context,
-            reasoning: thinking,
+            reasoning: model.thinking,
             session_id,
-            pin,
-            daybreak,
+            pin: model.pin.as_deref(),
+            daybreak: model.daybreak,
         };
         let mut stream = match bridge.stream(request).await {
             Ok(stream) => stream,
             Err(e) => {
-                turn(node).message.set_stop_reason("error");
+                turn(node).message.stop_reason = PiStop::Error;
                 return Ok(StreamEnd::Error(e));
             }
         };
@@ -359,13 +379,13 @@ impl Agent {
                     abort_deadline = Some(tokio::time::Instant::now() + ABORT_GRACE);
                 }
                 _ = tokio::time::sleep_until(deadline), if abort_deadline.is_some() => {
-                    turn(node).message.mark_aborted();
+                    turn(node).message.stop_reason = PiStop::Aborted;
                     return Ok(StreamEnd::Aborted);
                 }
                 ev = stream.events.recv() => match ev {
                     Some(StreamEvent::Partial(message)) => {
                         turn(node).message = message;
-                        store.publish_turn(node);
+                        host.publish_turn(node);
                         dirty = true;
                     }
                     Some(StreamEvent::Done(message)) => {
@@ -373,29 +393,29 @@ impl Agent {
                         break;
                     }
                     Some(StreamEvent::Failed(e)) => {
-                        turn(node).message.set_stop_reason("error");
+                        turn(node).message.stop_reason = PiStop::Error;
                         return Ok(StreamEnd::Error(e));
                     }
                     None => {
-                        turn(node).message.set_stop_reason("error");
+                        turn(node).message.stop_reason = PiStop::Error;
                         return Ok(StreamEnd::Error("pi bridge closed the stream".to_string()));
                     }
                 },
                 _ = tick.tick(), if dirty => {
-                    store.update_turn(node).await?;
+                    host.update_turn(node).await?;
                     dirty = false;
                 }
             }
         }
 
         let message = &turn(node).message;
-        Ok(match message.stop_reason() {
+        Ok(match StopReason::from(message.stop_reason) {
             StopReason::Aborted => StreamEnd::Aborted,
             StopReason::Error => StreamEnd::Error(
                 message
-                    .error_message()
-                    .unwrap_or("The provider stopped the response")
-                    .to_string(),
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "The provider stopped the response".to_string()),
             ),
             stop => StreamEnd::Finished(stop),
         })
@@ -426,58 +446,42 @@ impl Agent {
             turn(node).tool_results.insert(id, result);
             worst = worst.max(end);
             if end == ToolEnd::Done {
-                ctx.store.update_turn(node).await?;
+                ctx.host.update_turn(node).await?;
             }
         }
         Ok(worst)
     }
 
-    async fn run_tool(
-        &self,
-        ctx: &RunContext<'_>,
-        turn_id: &str,
-        call: &Call,
-    ) -> (ToolResult, ToolEnd) {
+    async fn run_tool(&self, ctx: &RunContext<'_>, turn_id: &str, call: &Call) -> ToolOutput {
         if let Some(error) = &call.error {
             return (ToolResult::new(error.clone(), true), ToolEnd::Done);
         }
-        let cancel = ctx.cancel;
-        if call.name == goal::NAME && (ctx.goal)() {
-            let result = match (ctx.goal_complete)() {
-                Ok(()) => ToolResult::new(goal::RESULT, false),
-                Err(message) => ToolResult::new(message, true),
-            };
-            return (result, ToolEnd::Done);
-        }
-        match (call.name.as_str(), &self.tools.web_search, ctx.spawner) {
-            (bash::NAME, _, _) if self.tools.bash => {
-                let out = bash::run(ctx.sandbox, &call.arguments, cancel).await;
-                (out.result, out.end)
+        let RunContext {
+            host,
+            sandbox,
+            cancel,
+            ..
+        } = *ctx;
+        let args = &call.arguments;
+        match call.name.as_str() {
+            bash::NAME if self.tools.bash => bash::run(sandbox, args, cancel).await,
+            web_search::NAME if let Some(bx) = &self.tools.web_search => {
+                web_search::run(bx, args, cancel).await
             }
-            (web_search::NAME, Some(bx), _) => {
-                web_search::run(bx, &call.arguments, cancel).await
+            task::NAME if self.tools.task => {
+                task::run(host.spawner(), turn_id, &call.id, args, cancel).await
             }
-            (task::NAME, _, Some(spawner)) if self.tools.task => {
-                task::run(spawner, turn_id, &call.id, &call.arguments, cancel).await
+            goal::NAME if host.goal_active() => {
+                let result = match host.goal_complete() {
+                    Ok(()) => ToolResult::new(goal::RESULT, false),
+                    Err(message) => ToolResult::new(message, true),
+                };
+                (result, ToolEnd::Done)
             }
-            (task::NAME, _, _) => (
-                ToolResult::new("Subagents are disabled", true),
-                ToolEnd::Done,
-            ),
-            (other, _, _) => (
+            other => (
                 ToolResult::new(format!("Unknown tool: {other}"), true),
                 ToolEnd::Done,
             ),
         }
-    }
-}
-
-fn finalize(node: &mut Node, status: NodeStatus, stop: StopReason, error: Option<String>) {
-    node.status = status;
-    node.stop_reason = Some(stop);
-    let t = turn(node);
-    t.fill_missing_results();
-    if error.is_some() {
-        t.error = error;
     }
 }

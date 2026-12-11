@@ -17,9 +17,8 @@ use std::{io::Write, sync::Arc, time::Duration};
 
 use base64::prelude::*;
 use futures::StreamExt;
-use rai_client::{Connection, Incoming};
-use rai_protocol::{Daybreak, Hello, SubagentModel};
-use rai_tree::SandboxMode;
+use rai_protocol::Hello;
+use rai_protocol::client::{Connection, Incoming};
 use ratatui::crossterm::{
     cursor::SetCursorStyle,
     event::{DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, EventStream, KeyEventKind},
@@ -28,9 +27,10 @@ use ratatui::crossterm::{
 };
 use tokio::sync::mpsc;
 
+pub use crate::app::Startup;
 use crate::{
-    app::{App, Local},
-    keymap::Mode,
+    app::{App, Screen as View},
+    editor::ViMode,
     term::{Screen, ansi},
 };
 
@@ -53,9 +53,10 @@ fn restore() {
 fn draw(screen: &mut Screen, app: &mut App) -> std::io::Result<()> {
     let width = screen.width();
     if app.in_graph() {
-        let (lines, cursor) = app.graph_lines(width, screen.height());
-        let lines = lines.iter().map(|l| ansi(l, width)).collect();
-        screen.draw_alt(lines, cursor)
+        let frame = app.graph_frame(width, screen.height());
+        let lines = frame.lines.iter().map(|l| ansi(l, width)).collect();
+        app.place_graph(frame.layout, frame.off);
+        screen.draw_alt(lines, frame.cursor)
     } else {
         let (lines, cursor) = ui::document(app, width);
         screen.render(lines, cursor)
@@ -66,16 +67,8 @@ pub async fn run(
     conn: Arc<Connection>,
     hello: Hello,
     mut in_rx: mpsc::UnboundedReceiver<Incoming>,
-    session: Option<String>,
-    mode: SandboxMode,
-    model: String,
-    daybreak: Option<Daybreak>,
-    subagent_model: SubagentModel,
-    default_goal: Option<String>,
-    goal_limit: Option<f64>,
+    startup: Startup,
 ) -> Result<(), String> {
-    let (local_tx, mut local_rx) = mpsc::unbounded_channel::<Local>();
-
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
     let kitty = supports_keyboard_enhancement().unwrap_or(false);
     term::KITTY.store(kitty, std::sync::atomic::Ordering::SeqCst);
@@ -94,32 +87,26 @@ pub async fn run(
         }
     };
 
-    let mut app = App::new(
-        conn,
-        local_tx,
-        session,
-        mode,
-        model,
-        daybreak,
-        subagent_model,
-        default_goal,
-        goal_limit,
-    );
+    let mut app = App::new(conn, startup);
     app.on_hello(hello);
     let mut events = EventStream::new();
     let mut exit_error: Option<String> = None;
     let mut bar: Option<bool> = None;
 
     loop {
-        if let Err(e) = draw(&mut screen, &mut app) {
+        app.tick();
+        let drawn = draw(&mut screen, &mut app);
+        app.flush();
+        if let Err(e) = drawn {
             exit_error = Some(format!("Failed to draw: {e}"));
             break;
         }
 
-        let want_bar = matches!(
-            app.mode,
-            Mode::Insert | Mode::Search | Mode::Models | Mode::Endpoints
-        );
+        let want_bar = match app.screen {
+            View::Prompt => app.editor.mode() == ViMode::Insert,
+            View::Graph => false,
+            View::Search | View::Models(_) | View::Endpoints(_) => true,
+        };
         if bar != Some(want_bar) {
             let style = if want_bar {
                 SetCursorStyle::SteadyBar
@@ -171,7 +158,6 @@ pub async fn run(
                     break;
                 }
             },
-            Some(msg) = local_rx.recv() => app.on_local(msg),
             _ = tokio::time::sleep(tick) => {}
         }
     }

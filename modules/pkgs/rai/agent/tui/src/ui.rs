@@ -1,18 +1,17 @@
-use std::{sync::OnceLock, time::Instant};
+use std::{borrow::Cow, ops::Range, sync::OnceLock, time::Instant};
 
-use rai_protocol::{EndpointRow, QueueKind, SandboxState};
-use rai_tree::{SandboxMode, context_percent, context_used, one_line};
+use rai_protocol::{QueueKind, SandboxState, UsageSource, percentiles};
+use rai_protocol::{SandboxMode, context_percent, context_used, now_ms, one_line};
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
 
 use crate::{
-    app::{App, ModelTarget},
+    app::{App, EndpointPicker, ModelPicker, ModelTarget, Screen},
     complete,
     conversation::View,
     editor::ViMode,
-    keymap::Mode,
     term::ansi,
     text::{truncate, width},
     theme::*,
@@ -83,17 +82,56 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-pub fn document(app: &mut App, width: usize) -> (Vec<String>, (usize, usize)) {
+fn push<'a>(lines: &mut Vec<String>, w: usize, text: impl Into<Cow<'a, str>>, style: Style) {
+    lines.push(ansi(&Line::from(Span::styled(text, style)), w));
+}
+
+fn rule(lines: &mut Vec<String>, w: usize, style: Style) {
+    push(lines, w, "─".repeat(w), style);
+}
+
+fn list_window(sel: usize, total: usize, rows: usize) -> Range<usize> {
+    let start = (sel + 1).saturating_sub(rows);
+    start..(start + rows).min(total)
+}
+
+fn counter(lines: &mut Vec<String>, w: usize, indent: &str, sel: usize, total: usize, rows: usize, style: Style) {
+    if total > rows {
+        push(lines, w, format!("{indent}({}/{total})", sel + 1), style);
+    }
+}
+
+fn filter_row(lines: &mut Vec<String>, w: usize, prompt: &str, filter: &str) -> (usize, usize) {
+    let cursor = (
+        lines.len(),
+        (width(prompt) + width(filter)).min(w.saturating_sub(1)),
+    );
+    lines.push(ansi(
+        &Line::from(vec![
+            Span::styled(prompt, fg(MUTED)),
+            Span::styled(filter, fg(TEXT)),
+        ]),
+        w,
+    ));
+    cursor
+}
+
+fn arrow(selected: bool) -> &'static str {
+    if selected { " → " } else { "   " }
+}
+
+pub fn document(app: &App, width: usize) -> (Vec<String>, (usize, usize)) {
     let view = View {
         width,
-        expanded: app.expanded,
-        thinking: app.show_thinking,
+        expanded: app.chat.expanded,
+        thinking: app.chat.show_thinking,
     };
     let mut lines = vec![String::new(); TOP_PADDING];
     let tasks = app.task_progress();
-    lines.extend(app.conv.lines(view, &app.tool_started, &tasks));
+    lines.extend(app.chat.conv.lines(view, &app.chat.tool_started, &tasks));
 
     let bash_running = app
+        .chat
         .conv
         .nodes
         .last()
@@ -117,79 +155,63 @@ pub fn document(app: &mut App, width: usize) -> (Vec<String>, (usize, usize)) {
                 QueueKind::Steer => "Steering",
                 QueueKind::FollowUp => "Follow-up",
             };
-            let text = format!(" {label}: {}", one_line(&queued.text, width));
-            lines.push(ansi(&Line::from(Span::styled(text, fg(MUTED))), width));
+            push(&mut lines, width, format!(" {label}: {}", one_line(&queued.text, width)), fg(MUTED));
         }
-        let hint = " ↳ Alt+Up to edit queued messages";
-        lines.push(ansi(&Line::from(Span::styled(hint, fg(DIM))), width));
+        push(&mut lines, width, " ↳ Alt+Up to edit queued messages", fg(DIM));
     }
 
-    if app.mode == Mode::Models {
-        let cursor = model_picker(app, width, &mut lines);
-        lines.push(ansi(&footer(app, width), width));
-        return (lines, cursor);
-    }
-
-    if app.mode == Mode::Endpoints {
-        let cursor = endpoint_picker(app, width, &mut lines);
-        lines.push(ansi(&footer(app, width), width));
-        return (lines, cursor);
-    }
-
-    let border = if app.editor.text().trim_start().starts_with('!') {
-        fg(BASH_MODE)
-    } else {
-        fg(THINKING_OFF)
+    let cursor = match &app.screen {
+        Screen::Models(p) => model_picker(app, p, width, &mut lines),
+        Screen::Endpoints(p) => endpoint_picker(app, p, width, &mut lines),
+        _ => prompt(app, width, &mut lines),
     };
+    lines.push(ansi(&footer(app, width), width));
+    (lines, cursor)
+}
+
+fn prompt(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usize) {
+    let bash = app.editor.chars().iter().find(|c| !c.is_whitespace()) == Some(&'!');
+    let border = fg(if bash { BASH_MODE } else { THINKING_OFF });
     let (rows, cursor) = app
         .editor
-        .layout(width.saturating_sub(1), Style::default().bg(SELECTED_BG));
+        .layout(w.saturating_sub(1), Style::default().bg(SELECTED_BG));
     lines.push(String::new());
-    lines.push(ansi(&Line::from(Span::styled("─".repeat(width), border)), width));
+    rule(lines, w, border);
     let editor_top = lines.len();
     for row in rows {
-        lines.push(ansi(&row.style(fg(TEXT)), width));
+        lines.push(ansi(&row.style(fg(TEXT)), w));
     }
 
-    let name = match app.mode {
-        Mode::Normal => Some("NORMAL"),
-        Mode::Visual if app.editor.mode() == ViMode::VLine => Some("VISUAL LINE"),
-        Mode::Visual => Some("VISUAL"),
+    let name = match app.vi_mode() {
+        Some(ViMode::Normal) => Some("NORMAL"),
+        Some(ViMode::VLine) => Some("VISUAL LINE"),
+        Some(ViMode::Visual) => Some("VISUAL"),
         _ => None,
     };
-    let bottom = match name {
-        Some(name) => {
-            let pending = app.editor.pending();
-            let label = if pending.is_empty() {
-                format!(" {name} ")
-            } else {
-                format!(" {name} {pending} ")
-            };
-            let lw = crate::text::width(&label);
-            if width > lw + 2 {
-                format!("{}{label}", "─".repeat(width - lw))
-            } else {
-                "─".repeat(width)
-            }
+    let label = name.map(|name| match app.editor.pending() {
+        pending if pending.is_empty() => format!(" {name} "),
+        pending => format!(" {name} {pending} "),
+    });
+    let bottom = match label {
+        Some(label) if w > width(&label) + 2 => {
+            format!("{}{label}", "─".repeat(w - width(&label)))
         }
-        None => "─".repeat(width),
+        _ => "─".repeat(w),
     };
-    lines.push(ansi(&Line::from(Span::styled(bottom, border)), width));
+    push(lines, w, bottom, border);
     if let Some(menu) = app.path_menu() {
         let entries: Vec<(String, &str)> =
             menu.items.iter().map(|item| (complete::label(item), "")).collect();
-        command_menu(&entries, menu.selected, width, &mut lines);
+        command_menu(&entries, menu.selected, w, lines);
     } else if let Some(menu) = app.command_menu() {
         let entries: Vec<(String, &str)> = menu
             .matches
             .iter()
             .map(|c| (c.name.to_string(), c.description))
             .collect();
-        command_menu(&entries, menu.selected, width, &mut lines);
+        command_menu(&entries, menu.selected, w, lines);
     }
-    lines.push(ansi(&footer(app, width), width));
-
-    (lines, (editor_top + cursor.0, cursor.1))
+    (editor_top + cursor.0, cursor.1)
 }
 
 fn command_menu(entries: &[(String, &str)], selected_idx: usize, w: usize, lines: &mut Vec<String>) {
@@ -228,55 +250,33 @@ fn command_menu(entries: &[(String, &str)], selected_idx: usize, w: usize, lines
         };
         lines.push(ansi(&Line::from(spans), w));
     }
-    if total > COMMAND_ROWS {
-        lines.push(ansi(
-            &Line::from(Span::styled(
-                format!("  ({}/{total})", selected_idx + 1),
-                fg(MUTED),
-            )),
-            w,
-        ));
-    }
+    counter(lines, w, "  ", selected_idx, total, COMMAND_ROWS, fg(MUTED));
 }
 
-fn model_picker(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usize) {
+fn model_picker(app: &App, p: &ModelPicker, w: usize, lines: &mut Vec<String>) -> (usize, usize) {
     let border = fg(BORDER_ACCENT);
     lines.push(String::new());
-    lines.push(ansi(&Line::from(Span::styled("─".repeat(w), border)), w));
-
-    let prompt = match app.model_target {
+    rule(lines, w, border);
+    let prompt = match p.target {
         ModelTarget::Main => " model: ",
         ModelTarget::Subagent => " subagent model: ",
     };
-    let cursor = (
-        lines.len(),
-        (width(prompt) + width(&app.model_filter)).min(w.saturating_sub(1)),
-    );
-    lines.push(ansi(
-        &Line::from(vec![
-            Span::styled(prompt, fg(MUTED)),
-            Span::styled(app.model_filter.clone(), fg(TEXT)),
-        ]),
-        w,
-    ));
+    let cursor = filter_row(lines, w, prompt, &p.picker.filter);
 
-    let matches = app.model_matches();
+    let matches = p.matches(&app.server.models);
     if matches.is_empty() {
-        lines.push(ansi(
-            &Line::from(Span::styled("   No matching models", fg(MUTED))),
-            w,
-        ));
+        push(lines, w, "   No matching models", fg(MUTED));
     }
-    let start = (app.model_sel + 1).saturating_sub(PICKER_ROWS);
-    let current = app.model_selected();
-    for (i, m) in matches.iter().enumerate().skip(start).take(PICKER_ROWS) {
-        let selected = i == app.model_sel;
+    let current = app.model_selected(p.target);
+    for i in list_window(p.picker.sel, matches.len(), PICKER_ROWS) {
+        let m = &matches[i];
+        let selected = i == p.picker.sel;
         let detail = match m.info {
             Some(info) => format!("  {}", tokens(info.context_window)),
-            None => format!("  same as {}", app.model),
+            None => format!("  same as {}", app.settings.model),
         };
         let mut spans = vec![
-            Span::styled(if selected { " → " } else { "   " }, fg(ACCENT)),
+            Span::styled(arrow(selected), fg(ACCENT)),
             Span::styled(
                 m.choice.label().to_string(),
                 if selected { bold(ACCENT) } else { fg(TEXT) },
@@ -288,67 +288,30 @@ fn model_picker(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usize) 
         }
         lines.push(ansi(&Line::from(spans), w));
     }
-    if matches.len() > PICKER_ROWS {
-        lines.push(ansi(
-            &Line::from(Span::styled(
-                format!("   ({}/{})", app.model_sel + 1, matches.len()),
-                fg(DIM),
-            )),
-            w,
-        ));
-    }
-
-    lines.push(ansi(&Line::from(Span::styled("─".repeat(w), border)), w));
+    counter(lines, w, "   ", p.picker.sel, matches.len(), PICKER_ROWS, fg(DIM));
+    rule(lines, w, border);
     cursor
 }
 
-
-fn endpoint_picker(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usize) {
+fn endpoint_picker(app: &App, p: &EndpointPicker, w: usize, lines: &mut Vec<String>) -> (usize, usize) {
     let border = fg(BORDER_ACCENT);
     lines.push(String::new());
-    lines.push(ansi(&Line::from(Span::styled("─".repeat(w), border)), w));
-
-    let view_only = if app.endpoint_view_only {
-        " (view only)"
-    } else {
-        ""
+    rule(lines, w, border);
+    let view_only = if p.view_only { " (view only)" } else { "" };
+    push(lines, w, format!(" openrouter endpoints — {}{view_only}", p.model), bold(ACCENT));
+    let note = match p.view_only {
+        true => "all quants · tool-capable · cheapest first · routing ignored by this transport",
+        false => "all quants · tool-capable · cheapest first",
     };
-    lines.push(ansi(
-        &Line::from(Span::styled(
-            format!(" openrouter endpoints — {}{view_only}", app.endpoint_model),
-            bold(ACCENT),
-        )),
-        w,
-    ));
-    let note = if app.endpoint_view_only {
-        "all quants · tool-capable · cheapest first · routing ignored by this transport"
-    } else {
-        "all quants · tool-capable · cheapest first"
-    };
-    lines.push(ansi(&Line::from(Span::styled(note, fg(MUTED))), w));
-
-    let prompt = " filter: ";
-    let cursor = (
-        lines.len(),
-        (width(prompt) + width(&app.endpoint_filter)).min(w.saturating_sub(1)),
-    );
-    lines.push(ansi(
-        &Line::from(vec![
-            Span::styled(prompt, fg(MUTED)),
-            Span::styled(app.endpoint_filter.clone(), fg(TEXT)),
-        ]),
-        w,
-    ));
+    push(lines, w, note, fg(MUTED));
+    let cursor = filter_row(lines, w, " filter: ", &p.picker.filter);
     lines.push(String::new());
 
-    let matches = app.endpoint_matches();
+    let matches = p.matches();
     if matches.is_empty() {
-        lines.push(ansi(
-            &Line::from(Span::styled("   no matching endpoints", fg(MUTED))),
-            w,
-        ));
+        push(lines, w, "   no matching endpoints", fg(MUTED));
     } else {
-        let levels = EndpointRow::levels(&app.endpoints);
+        let levels = percentiles(&p.rows);
         let mut header = vec![
             "provider".to_string(),
             "quant".to_string(),
@@ -356,7 +319,7 @@ fn endpoint_picker(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usiz
             "ctx".to_string(),
             "cost".to_string(),
         ];
-        header.extend(levels.iter().map(|level| format!("{level} tok/s")));
+        header.extend(levels.iter().map(|level| format!("p{level} tok/s")));
         let cells: Vec<Vec<String>> = matches
             .iter()
             .map(|row| {
@@ -367,7 +330,7 @@ fn endpoint_picker(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usiz
                     row.context.map(tokens).unwrap_or_else(|| "?".to_string()),
                     cost(row.cost()),
                 ];
-                cells.extend(levels.iter().map(|level| tps(row.tps(level))));
+                cells.extend(levels.iter().map(|level| tps(row.tps(*level))));
                 cells
             })
             .collect();
@@ -394,51 +357,34 @@ fn endpoint_picker(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usiz
                 .join("  ")
         };
 
-        lines.push(ansi(
-            &Line::from(Span::styled(format!("  {}", line(&header)), fg(MUTED))),
-            w,
-        ));
-        let total = matches.len();
-        let start = (app.endpoint_sel + 1).saturating_sub(PICKER_ROWS);
-        for index in start..(start + PICKER_ROWS).min(total) {
-            let row = matches[index];
-            let selected = index == app.endpoint_sel;
-            let pinned = app
-                .pins
-                .get(&app.endpoint_model)
-                .is_some_and(|pin| pin.tag == row.tag);
-            let cursor = if selected { " → " } else { "   " };
-            let marker = if pinned { "✓ " } else { "  " };
-            let text = line(&cells[index]);
+        push(lines, w, format!("  {}", line(&header)), fg(MUTED));
+        let pinned = app.server.pins.get(&p.model);
+        for index in list_window(p.picker.sel, matches.len(), PICKER_ROWS) {
+            let selected = index == p.picker.sel;
+            let marker = match pinned.is_some_and(|pin| pin.tag == matches[index].tag) {
+                true => "✓ ",
+                false => "  ",
+            };
             let spans = vec![
-                Span::styled(cursor, fg(ACCENT)),
+                Span::styled(arrow(selected), fg(ACCENT)),
                 Span::styled(marker, fg(SUCCESS)),
                 Span::styled(
-                    text,
+                    line(&cells[index]),
                     if selected { bold(ACCENT) } else { fg(TEXT) },
                 ),
             ];
             lines.push(ansi(&Line::from(spans), w));
         }
-        if total > PICKER_ROWS {
-            lines.push(ansi(
-                &Line::from(Span::styled(
-                    format!("   ({}/{total})", app.endpoint_sel + 1),
-                    fg(DIM),
-                )),
-                w,
-            ));
-        }
+        counter(lines, w, "   ", p.picker.sel, matches.len(), PICKER_ROWS, fg(DIM));
     }
 
     lines.push(String::new());
-    let help = if app.endpoint_view_only {
-        "type to filter · ↑↓ move · enter/esc close"
-    } else {
-        "type to filter · ↑↓ move · enter pin · esc cancel"
+    let help = match p.view_only {
+        true => "type to filter · ↑↓ move · enter/esc close",
+        false => "type to filter · ↑↓ move · enter pin · esc cancel",
     };
-    lines.push(ansi(&Line::from(Span::styled(help, fg(DIM))), w));
-    lines.push(ansi(&Line::from(Span::styled("─".repeat(w), border)), w));
+    push(lines, w, help, fg(DIM));
+    rule(lines, w, border);
     cursor
 }
 
@@ -464,7 +410,7 @@ fn context_tokens(n: u64) -> String {
 
 fn context(app: &App) -> Span<'static> {
     let window = app.current_model().map_or(0, |m| m.context_window);
-    let used = context_used(&app.conv.nodes);
+    let used = context_used(&app.chat.conv.nodes);
     let (text, percent) = match context_percent(used, window) {
         Some(percent) => (
             format!("{used}/{} ({}%)", context_tokens(window), fixed(percent, 1)),
@@ -504,10 +450,71 @@ fn truncate_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     out
 }
 
+fn usage_delta(resets_at: Option<i64>) -> Option<String> {
+    let resets_at = resets_at?;
+    let ms = resets_at.saturating_sub(now_ms());
+    if ms <= 0 {
+        return Some("now".to_string());
+    }
+    let mins = ms / 60_000;
+    let days = mins / 1440;
+    let hours = (mins % 1440) / 60;
+    let minutes = mins % 60;
+    Some(if days > 0 {
+        if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if minutes > 0 {
+            format!("{hours}h{minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{minutes}m")
+    })
+}
+
+fn session_cost(app: &App) -> f64 {
+    app.chat.conv
+        .nodes
+        .iter()
+        .filter_map(|n| n.turn().and_then(|t| t.message.usage()))
+        .map(|u| u.cost.total)
+        .sum()
+}
+
+fn usage_span(app: &App) -> Option<Span<'static>> {
+    let info = app.usage.info.as_ref().filter(|info| info.model == app.settings.model)?;
+    match info.source {
+        UsageSource::Openrouter => {
+            let credits = info.usage.credits.as_ref()?;
+            let remaining = credits.total_credits - credits.total_usage;
+            Some(Span::styled(
+                format!("{} used ({} left)", cost(session_cost(app)), cost(remaining)),
+                fg(DIM),
+            ))
+        }
+        UsageSource::Anthropic | UsageSource::Openai => {
+            let window = info.usage.primary.as_ref()?;
+            let reset = usage_delta(window.resets_at)
+                .map(|delta| format!(" (reset {delta})"))
+                .unwrap_or_default();
+            Some(Span::styled(
+                format!("Usage {}%{reset}", window.percent.round() as i64),
+                fg(DIM),
+            ))
+        }
+    }
+}
+
 fn footer(app: &App, w: usize) -> Line<'static> {
     let dim = fg(DIM);
     let mut parts: Vec<Span<'static>> = vec![];
     let usage = app
+        .chat
         .conv
         .nodes
         .iter()
@@ -523,11 +530,14 @@ fn footer(app: &App, w: usize) -> Line<'static> {
         }
     }
     parts.push(context(app));
-    if let Some(tps) = &app.tps {
+    if let Some(tps) = &app.chat.tps {
         parts.push(Span::styled(tps.clone(), dim));
     }
-    if !app.gens.is_empty() {
-        parts.push(Span::styled(format!("{} running", app.gens.len()), dim));
+    if let Some(usage) = usage_span(app) {
+        parts.push(usage);
+    }
+    if !app.server.gens.is_empty() {
+        parts.push(Span::styled(format!("{} running", app.server.gens.len()), dim));
     }
     let mut left: Vec<Span<'static>> = vec![];
     for (i, part) in parts.into_iter().enumerate() {
@@ -547,22 +557,23 @@ fn footer(app: &App, w: usize) -> Line<'static> {
         None => Some("no sandbox".to_string()),
     };
     let model = match app.pin_label() {
-        Some(pin) => format!("({pin}) {}", app.model),
-        None => app.model.clone(),
+        Some(pin) => format!("({pin}) {}", app.settings.model),
+        None => app.settings.model.clone(),
     };
     let thinking = app
         .current_model()
         .filter(|m| m.reasoning())
-        .map(|_| app.effective_thinking());
+        .map(|_| app.effective_thinking().to_string());
     let subagent = app
+        .settings
         .subagent_model
         .key()
         .map(|key| format!("sub:{key}"));
-    let viewing = app.conv.spawned_by().map(|_| "subagent (ctrl+g to return)".to_string());
+    let viewing = app.chat.conv.spawned_by().map(|_| "subagent (ctrl+g to return)".to_string());
     let right = [
         viewing,
         app.goal_label(),
-        app.clear_next.then(|| "clear next".to_string()),
+        app.chat.clear_next.then(|| "clear next".to_string()),
         app.daybreak_label(),
         sandbox,
         Some(model),

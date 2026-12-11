@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["ai", "tree", "agent", "sandbox", "runtime", "protocol", "tui", "cli", "tools", "client"]
+members = ["ai", "tree", "agent", "sandbox", "runtime", "protocol", "tui", "cli", "tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,7 +15,6 @@ rai-runtime = { path = "runtime" }
 rai-protocol = { path = "protocol" }
 rai-tui = { path = "tui" }
 rai-tools = { path = "tools" }
-rai-client = { path = "client" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -28,9 +27,11 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_plain = "1"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = "0.7"
+unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v7"] }
 wait-timeout = "0.2"

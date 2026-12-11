@@ -1,58 +1,87 @@
+use crate::app::App;
+
+pub enum Run {
+    Plain(fn(&mut App)),
+    Rest(fn(&mut App, &str)),
+    Words(fn(&mut App, &[&str])),
+}
+
 pub struct Command {
     pub name: &'static str,
     pub description: &'static str,
+    pub run: Run,
+}
+
+const fn command(name: &'static str, description: &'static str, run: Run) -> Command {
+    Command {
+        name,
+        description,
+        run,
+    }
 }
 
 pub const COMMANDS: &[Command] = &[
-    Command {
-        name: "new",
-        description: "Start a new conversation",
-    },
-    Command {
-        name: "btw",
-        description: "Ask a side question in a new branch from the latest stable node",
-    },
-    Command {
-        name: "or-model",
-        description: "Pin an OpenRouter provider for the current model",
-    },
-    Command {
-        name: "daybreak",
-        description: "Toggle Daybreak, or set it with blue, red or off",
-    },
-    Command {
-        name: "subagent-model",
-        description: "Pick the subagent model, or set it with inherit or <provider>/<id>",
-    },
-    Command {
-        name: "clear",
-        description: "Clear the context for the next message, keeping the history visible",
-    },
-    Command {
-        name: "goal",
-        description: "Set a long-running goal the agent pursues until complete",
-    },
-    Command {
-        name: "goal-resume",
-        description: "Resume the last goal without resetting the context",
-    },
-    Command {
-        name: "goal-limit",
-        description: "Hand over to a fresh context at a context usage percentage (e.g. 50%, off or now)",
-    },
-    Command {
-        name: "goal-lock",
-        description: "Toggle whether the agent can mark the goal complete",
-    },
-    Command {
-        name: "goal-last-lap",
-        description: "Let the current goal finish without resetting the context (on/off, toggles by default)",
-    },
-    Command {
-        name: "parent",
-        description: "Return from a subagent to its parent conversation",
-    },
+    command("new", "Start a new conversation", Run::Plain(App::cmd_new)),
+    command(
+        "btw",
+        "Ask a side question in a new branch from the latest stable node",
+        Run::Rest(App::btw),
+    ),
+    command(
+        "or-model",
+        "Pin an OpenRouter provider for the current model",
+        Run::Words(App::cmd_or_model),
+    ),
+    command(
+        "daybreak",
+        "Toggle Daybreak, or set it with blue, red or off",
+        Run::Words(App::set_daybreak),
+    ),
+    command(
+        "subagent-model",
+        "Pick the subagent model, or set it with inherit or <provider>/<id>",
+        Run::Words(App::cmd_subagent_model),
+    ),
+    command(
+        "clear",
+        "Clear the context for the next message, keeping the history visible",
+        Run::Plain(App::toggle_clear),
+    ),
+    command(
+        "goal",
+        "Set a long-running goal the agent pursues until complete",
+        Run::Rest(App::cmd_goal),
+    ),
+    command(
+        "goal-resume",
+        "Resume the last goal without resetting the context",
+        Run::Plain(|app| app.start_goal(None)),
+    ),
+    command(
+        "goal-limit",
+        "Hand over to a fresh context at a context usage percentage (e.g. 50%, off or now)",
+        Run::Words(App::set_goal_limit),
+    ),
+    command(
+        "goal-lock",
+        "Toggle whether the agent can mark the goal complete",
+        Run::Plain(App::cmd_goal_lock),
+    ),
+    command(
+        "goal-last-lap",
+        "Let the current goal finish without resetting the context (on/off, toggles by default)",
+        Run::Words(App::goal_last_lap),
+    ),
+    command(
+        "parent",
+        "Return from a subagent to its parent conversation",
+        Run::Plain(App::cmd_parent),
+    ),
 ];
+
+pub fn find(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.name == name)
+}
 
 pub fn matching(query: &str) -> Vec<&'static Command> {
     let tokens: Vec<String> = query

@@ -10,7 +10,7 @@ path = "src/main.rs"
 [dependencies]
 rai-agent.workspace = true
 rai-ai.workspace = true
-rai-client.workspace = true
+rai-protocol.workspace = true
 rai-runtime.workspace = true
 rai-tree.workspace = true
 rai-tui.workspace = true

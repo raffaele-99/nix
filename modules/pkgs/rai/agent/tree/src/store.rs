@@ -1,11 +1,14 @@
 use std::path::Path;
 
-use rai_ai::StopReason;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, ToSql, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    Body, ForkKind, Generation, GenerationState, Node, NodeId, NodeKind, NodeStatus, SandboxMode,
-    SpawnRef, TurnPayload, UserPayload, fork_directive, now_ms,
+    Body, ForkKind, Generation, GenerationState, Node, NodeId, NodeKind, NodeStatus, SpawnRef,
+    fork_directive, now_ms,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -14,14 +17,41 @@ fn err(e: impl std::fmt::Display) -> String {
     format!("database error: {e}")
 }
 
-const SCHEMA_VERSION: i64 = 5;
+struct Sql<T>(T);
+
+impl<T: Serialize> ToSql for Sql<T> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        serde_plain::to_string(&self.0)
+            .map(ToSqlOutput::from)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+    }
+}
+
+impl<T: DeserializeOwned> FromSql for Sql<T> {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        serde_plain::from_str(value.as_str()?)
+            .map(Sql)
+            .map_err(FromSqlError::other)
+    }
+}
+
+fn get<T: DeserializeOwned>(row: &Row, column: &str) -> rusqlite::Result<T> {
+    row.get::<_, Sql<T>>(column).map(|v| v.0)
+}
+
+fn get_opt<T: DeserializeOwned>(row: &Row, column: &str) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<Sql<T>>>(column).map(|v| v.map(|v| v.0))
+}
+
+const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "
 CREATE TABLE nodes(
-  id               TEXT PRIMARY KEY,
+  seq              INTEGER PRIMARY KEY,
+  id               TEXT NOT NULL UNIQUE,
   parent_id        TEXT NULL REFERENCES nodes(id),
   kind             TEXT NOT NULL,
-  payload          TEXT NOT NULL,
+  body             TEXT NOT NULL,
   status           TEXT NOT NULL,
   stop_reason      TEXT NULL,
   exchange_root_id TEXT NOT NULL,
@@ -35,7 +65,7 @@ CREATE INDEX nodes_parent ON nodes(parent_id);
 CREATE INDEX nodes_spawned_by ON nodes(spawned_by_turn);
 CREATE INDEX nodes_exchange ON nodes(exchange_root_id);
 CREATE INDEX nodes_status ON nodes(status);
-CREATE VIRTUAL TABLE nodes_fts USING fts5(node_id UNINDEXED, text);
+CREATE VIRTUAL TABLE nodes_fts USING fts5(text);
 CREATE TABLE generations(
   id           TEXT PRIMARY KEY,
   root_user_id TEXT NOT NULL,
@@ -52,80 +82,32 @@ CREATE INDEX generations_state ON generations(state);
 CREATE INDEX generations_root ON generations(root_user_id);
 ";
 
-const MIGRATE_3_TO_4: &str = "
-ALTER TABLE nodes ADD COLUMN spawned_by_turn TEXT NULL;
-ALTER TABLE nodes ADD COLUMN spawned_by_call TEXT NULL;
-CREATE INDEX nodes_spawned_by ON nodes(spawned_by_turn);
-";
-
-const MIGRATE_4_TO_5: &str = "
-ALTER TABLE nodes ADD COLUMN spawned_fork INTEGER NOT NULL DEFAULT 0;
-";
-
-fn cols(prefix: &str) -> String {
-    [
-        "id",
-        "parent_id",
-        "kind",
-        "payload",
-        "status",
-        "stop_reason",
-        "exchange_root_id",
-        "fork_kind",
-        "created_at",
-        "spawned_by_turn",
-        "spawned_by_call",
-        "spawned_fork",
-    ]
-    .iter()
-    .map(|c| format!("{prefix}{c}"))
-    .collect::<Vec<_>>()
-    .join(", ")
-}
+const NODE_COLS: &str = "n.id, n.parent_id, n.body, n.status, n.stop_reason, n.exchange_root_id, \
+     n.fork_kind, n.created_at, n.spawned_by_turn, n.spawned_by_call, n.spawned_fork";
 
 fn row_to_node(row: &Row) -> rusqlite::Result<Node> {
-    let kind: String = row.get(2)?;
-    let payload: String = row.get(3)?;
-    let status: String = row.get(4)?;
-    let stop_reason: Option<String> = row.get(5)?;
-    let fork_kind: Option<String> = row.get(7)?;
-    let spawned_by_turn: Option<String> = row.get(9)?;
-    let spawned_by_call: Option<String> = row.get(10)?;
-    let spawned_fork: bool = row.get(11)?;
-
-    let conv = |e: String| {
-        rusqlite::Error::FromSqlConversionFailure(
-            3,
-            rusqlite::types::Type::Text,
-            Box::<dyn std::error::Error + Send + Sync>::from(e),
-        )
-    };
-
-    let body = match kind.as_str() {
-        "user" => Body::User(
-            serde_json::from_str::<UserPayload>(&payload).map_err(|e| conv(e.to_string()))?,
-        ),
-        "turn" => Body::Turn(
-            serde_json::from_str::<TurnPayload>(&payload).map_err(|e| conv(e.to_string()))?,
-        ),
-        other => return Err(conv(format!("unknown node kind {other}"))),
-    };
-
+    let body: String = row.get("body")?;
+    let body: Body = serde_json::from_str(&body).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.into())
+    })?;
+    let turn_id: Option<String> = row.get("spawned_by_turn")?;
+    let call_id: Option<String> = row.get("spawned_by_call")?;
+    let fork: bool = row.get("spawned_fork")?;
     Ok(Node {
-        id: row.get(0)?,
-        parent_id: row.get(1)?,
+        id: row.get("id")?,
+        parent_id: row.get("parent_id")?,
         body,
-        status: NodeStatus::parse(&status).ok_or_else(|| conv(format!("bad status {status}")))?,
-        stop_reason: stop_reason.as_deref().and_then(StopReason::parse),
-        exchange_root_id: row.get(6)?,
-        fork_kind: fork_kind.as_deref().and_then(ForkKind::parse),
-        created_at: row.get(8)?,
-        spawned_by: spawned_by_turn
-            .zip(spawned_by_call)
+        status: get(row, "status")?,
+        stop_reason: get_opt(row, "stop_reason")?,
+        exchange_root_id: row.get("exchange_root_id")?,
+        fork_kind: get_opt(row, "fork_kind")?,
+        created_at: row.get("created_at")?,
+        spawned_by: turn_id
+            .zip(call_id)
             .map(|(turn_id, call_id)| SpawnRef {
                 turn_id,
                 call_id,
-                fork: spawned_fork,
+                fork,
             }),
     })
 }
@@ -133,35 +115,22 @@ fn row_to_node(row: &Row) -> rusqlite::Result<Node> {
 const GENERATION_COLS: &str = "id, root_user_id, leaf_node_id, state, model, sandbox_id, sandbox_mode, started_at, finished_at, error";
 
 fn row_to_generation(row: &Row) -> rusqlite::Result<Generation> {
-    let state: String = row.get(3)?;
-    let mode: String = row.get(6)?;
-    let sandbox_mode = SandboxMode::parse(&mode).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            6,
-            rusqlite::types::Type::Text,
-            format!("unknown sandbox mode {mode}").into(),
-        )
-    })?;
     Ok(Generation {
-        id: row.get(0)?,
-        root_user_id: row.get(1)?,
-        leaf_node_id: row.get(2)?,
-        state: GenerationState::parse(&state).unwrap_or(GenerationState::Interrupted),
-        model: row.get(4)?,
-        sandbox_id: row.get(5)?,
-        sandbox_mode,
-        started_at: row.get(7)?,
-        finished_at: row.get(8)?,
-        error: row.get(9)?,
+        id: row.get("id")?,
+        root_user_id: row.get("root_user_id")?,
+        leaf_node_id: row.get("leaf_node_id")?,
+        state: get(row, "state")?,
+        model: row.get("model")?,
+        sandbox_id: row.get("sandbox_id")?,
+        sandbox_mode: get(row, "sandbox_mode")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+        error: row.get("error")?,
     })
 }
 
-fn payload_json(node: &Node) -> Result<String> {
-    match &node.body {
-        Body::User(u) => serde_json::to_string(u),
-        Body::Turn(t) => serde_json::to_string(t),
-    }
-    .map_err(err)
+fn body_json(node: &Node) -> Result<String> {
+    serde_json::to_string(&node.body).map_err(err)
 }
 
 fn fts_query(query: &str) -> Option<String> {
@@ -169,11 +138,33 @@ fn fts_query(query: &str) -> Option<String> {
         .split_whitespace()
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" "))
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+fn reindex(conn: &Connection, node: &Node) -> Result<()> {
+    if node.status.is_running() {
+        return Ok(());
     }
+    conn.execute(
+        "INSERT OR REPLACE INTO nodes_fts(rowid, text) VALUES ((SELECT seq FROM nodes WHERE id = ?1), ?2)",
+        params![node.id, node.search_text()],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn update_node(conn: &Connection, node: &Node) -> Result<()> {
+    conn.execute(
+        "UPDATE nodes SET body = ?1, status = ?2, stop_reason = ?3 WHERE id = ?4",
+        params![
+            body_json(node)?,
+            Sql(node.status),
+            node.stop_reason.map(Sql),
+            node.id,
+        ],
+    )
+    .map_err(err)?;
+    reindex(conn, node)
 }
 
 pub struct Store {
@@ -199,15 +190,6 @@ impl Store {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(err)?;
             tx.commit().map_err(err)?;
-        } else if version == 3 || version == 4 {
-            let tx = conn.unchecked_transaction().map_err(err)?;
-            if version == 3 {
-                tx.execute_batch(MIGRATE_3_TO_4).map_err(err)?;
-            }
-            tx.execute_batch(MIGRATE_4_TO_5).map_err(err)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(err)?;
-            tx.commit().map_err(err)?;
         } else if version != SCHEMA_VERSION {
             return Err(format!(
                 "database schema version {version} is not supported (expected {SCHEMA_VERSION})"
@@ -217,83 +199,42 @@ impl Store {
         Ok(Store { conn })
     }
 
-    fn reindex(&self, node: &Node) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM nodes_fts WHERE node_id = ?1", [&node.id])
-            .map_err(err)?;
-        self.conn
-            .execute(
-                "INSERT INTO nodes_fts(node_id, text) VALUES (?1, ?2)",
-                params![node.id, node.search_text()],
-            )
-            .map_err(err)?;
-        Ok(())
-    }
-
     pub fn insert_node(&self, node: &Node, generation: Option<&str>) -> Result<()> {
         let tx = self.conn.unchecked_transaction().map_err(err)?;
-        self.conn
-            .execute(
-                "INSERT INTO nodes(id, parent_id, kind, payload, status, stop_reason, exchange_root_id, fork_kind, created_at, spawned_by_turn, spawned_by_call, spawned_fork)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    node.id,
-                    node.parent_id,
-                    node.kind().as_str(),
-                    payload_json(node)?,
-                    node.status.as_str(),
-                    node.stop_reason.map(StopReason::as_str),
-                    node.exchange_root_id,
-                    node.fork_kind.map(ForkKind::as_str),
-                    node.created_at,
-                    node.spawned_by.as_ref().map(|s| &s.turn_id),
-                    node.spawned_by.as_ref().map(|s| &s.call_id),
-                    node.spawned_by.as_ref().is_some_and(|s| s.fork),
-                ],
+        tx.execute(
+            "INSERT INTO nodes(id, parent_id, kind, body, status, stop_reason, exchange_root_id, fork_kind, created_at, spawned_by_turn, spawned_by_call, spawned_fork)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                node.id,
+                node.parent_id,
+                Sql(node.kind()),
+                body_json(node)?,
+                Sql(node.status),
+                node.stop_reason.map(Sql),
+                node.exchange_root_id,
+                node.fork_kind.map(Sql),
+                node.created_at,
+                node.spawned_by.as_ref().map(|s| &s.turn_id),
+                node.spawned_by.as_ref().map(|s| &s.call_id),
+                node.spawned_by.as_ref().is_some_and(|s| s.fork),
+            ],
+        )
+        .map_err(err)?;
+        reindex(&tx, node)?;
+        if let Some(generation) = generation {
+            tx.execute(
+                "UPDATE generations SET leaf_node_id = ?1 WHERE id = ?2",
+                params![node.id, generation],
             )
             .map_err(err)?;
-        if !node.status.is_running() {
-            self.reindex(node)?;
-        }
-        if let Some(generation) = generation {
-            self.conn
-                .execute(
-                    "UPDATE generations SET leaf_node_id = ?1 WHERE id = ?2",
-                    params![node.id, generation],
-                )
-                .map_err(err)?;
         }
         tx.commit().map_err(err)
     }
 
     pub fn update_node(&self, node: &Node) -> Result<()> {
         let tx = self.conn.unchecked_transaction().map_err(err)?;
-        self.conn
-            .execute(
-                "UPDATE nodes SET payload = ?1, status = ?2, stop_reason = ?3 WHERE id = ?4",
-                params![
-                    payload_json(node)?,
-                    node.status.as_str(),
-                    node.stop_reason.map(StopReason::as_str),
-                    node.id,
-                ],
-            )
-            .map_err(err)?;
-        if !node.status.is_running() {
-            self.reindex(node)?;
-        }
+        update_node(&tx, node)?;
         tx.commit().map_err(err)
-    }
-
-    pub fn node(&self, id: &str) -> Result<Option<Node>> {
-        self.conn
-            .query_row(
-                &format!("SELECT {} FROM nodes WHERE id = ?1", cols("")),
-                [id],
-                row_to_node,
-            )
-            .optional()
-            .map_err(err)
     }
 
     fn query_nodes(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Node>> {
@@ -302,21 +243,25 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<Node>>>().map_err(err)
     }
 
+    pub fn node(&self, id: &str) -> Result<Option<Node>> {
+        Ok(self
+            .query_nodes(&format!("SELECT {NODE_COLS} FROM nodes n WHERE n.id = ?1"), [id])?
+            .pop())
+    }
+
     pub fn children(&self, parent: Option<&str>) -> Result<Vec<Node>> {
         match parent {
             Some(parent) => self.query_nodes(
                 &format!(
-                    "SELECT {} FROM nodes WHERE parent_id = ?1 OR spawned_by_turn = ?1
-                     ORDER BY spawned_by_turn IS NOT NULL, created_at, rowid",
-                    cols("")
+                    "SELECT {NODE_COLS} FROM nodes n WHERE n.parent_id = ?1 OR n.spawned_by_turn = ?1
+                     ORDER BY n.spawned_by_turn IS NOT NULL, n.created_at, n.seq"
                 ),
                 [parent],
             ),
             None => self.query_nodes(
                 &format!(
-                    "SELECT {} FROM nodes WHERE parent_id IS NULL AND spawned_by_turn IS NULL
-                     ORDER BY created_at, rowid",
-                    cols("")
+                    "SELECT {NODE_COLS} FROM nodes n WHERE n.parent_id IS NULL AND n.spawned_by_turn IS NULL
+                     ORDER BY n.created_at, n.seq"
                 ),
                 [],
             ),
@@ -326,8 +271,7 @@ impl Store {
     pub fn subagents_of(&self, turn_id: &str) -> Result<Vec<Node>> {
         self.query_nodes(
             &format!(
-                "SELECT {} FROM nodes WHERE spawned_by_turn = ?1 ORDER BY created_at, rowid",
-                cols("")
+                "SELECT {NODE_COLS} FROM nodes n WHERE n.spawned_by_turn = ?1 ORDER BY n.created_at, n.seq"
             ),
             [turn_id],
         )
@@ -341,8 +285,7 @@ impl Store {
                    UNION ALL
                    SELECT n.id, n.parent_id, p.depth + 1 FROM nodes n JOIN path p ON n.id = p.parent_id
                  )
-                 SELECT {} FROM path p JOIN nodes n ON n.id = p.id ORDER BY p.depth DESC",
-                cols("n.")
+                 SELECT {NODE_COLS} FROM path p JOIN nodes n ON n.id = p.id ORDER BY p.depth DESC"
             ),
             [id],
         )
@@ -370,7 +313,7 @@ impl Store {
             return Err(format!("fork parent {} not found", spawn.turn_id));
         };
         turn.freeze_for_fork(&spawn.call_id);
-        if let Body::User(u) = &mut path[0].body {
+        if let Some(u) = path[0].user_mut() {
             u.text = fork_directive(&u.text);
         }
         above.append(&mut path);
@@ -393,34 +336,22 @@ impl Store {
     pub fn exchange_chain(&self, user_id: &str) -> Result<Vec<Node>> {
         self.query_nodes(
             &format!(
-                "SELECT {} FROM nodes WHERE exchange_root_id = ?1 ORDER BY created_at, rowid",
-                cols("")
+                "SELECT {NODE_COLS} FROM nodes n WHERE n.exchange_root_id = ?1 ORDER BY n.created_at, n.seq"
             ),
             [user_id],
         )
     }
 
     pub fn exchange_forks(&self, user_id: &str) -> Result<Vec<Node>> {
-        let mut forks = self.query_nodes(
+        self.query_nodes(
             &format!(
-                "SELECT {} FROM nodes c JOIN nodes p ON c.parent_id = p.id
-                 WHERE p.exchange_root_id = ?1 AND c.kind = 'user'
-                 ORDER BY c.created_at, c.rowid",
-                cols("c.")
-            ),
-            [user_id],
-        )?;
-        forks.extend(self.query_nodes(
-            &format!(
-                "SELECT {} FROM nodes c JOIN nodes p ON c.spawned_by_turn = p.id
+                "SELECT {NODE_COLS} FROM nodes n JOIN nodes p
+                   ON (n.parent_id = p.id AND n.kind = 'user') OR n.spawned_by_turn = p.id
                  WHERE p.exchange_root_id = ?1
-                 ORDER BY c.created_at, c.rowid",
-                cols("c.")
+                 ORDER BY n.created_at, n.seq"
             ),
             [user_id],
-        )?);
-        forks.sort_by_key(|n| n.created_at);
-        Ok(forks)
+        )
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Node>> {
@@ -429,9 +360,8 @@ impl Store {
         };
         self.query_nodes(
             &format!(
-                "SELECT {} FROM nodes_fts f JOIN nodes n ON n.id = f.node_id
-                 WHERE nodes_fts MATCH ?1 ORDER BY n.created_at, n.rowid LIMIT ?2",
-                cols("n.")
+                "SELECT {NODE_COLS} FROM nodes_fts f JOIN nodes n ON n.seq = f.rowid
+                 WHERE nodes_fts MATCH ?1 ORDER BY n.created_at, n.seq LIMIT ?2"
             ),
             params![q, limit as i64],
         )
@@ -441,40 +371,33 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id = ?1 AND kind = ?2)",
-                params![id, NodeKind::Turn.as_str()],
+                params![id, Sql(NodeKind::Turn)],
                 |r| r.get(0),
             )
             .map_err(err)
     }
 
     pub fn recover(&self) -> Result<Vec<Node>> {
-        let running = self.query_nodes(
-            &format!(
-                "SELECT {} FROM nodes WHERE status IN ('streaming', 'running_tools')",
-                cols("")
-            ),
-            [],
+        let mut running = self.query_nodes(
+            &format!("SELECT {NODE_COLS} FROM nodes n WHERE n.status IN (?1, ?2)"),
+            params![Sql(NodeStatus::Streaming), Sql(NodeStatus::RunningTools)],
         )?;
-
-        let mut recovered = vec![];
-        for mut node in running {
+        let tx = self.conn.unchecked_transaction().map_err(err)?;
+        for node in &mut running {
             node.mark_aborted();
-            self.update_node(&node)?;
-            recovered.push(node);
+            update_node(&tx, node)?;
         }
-
-        self.conn
-            .execute(
-                "UPDATE generations SET state = ?1, finished_at = ?2 WHERE state = ?3",
-                params![
-                    GenerationState::Interrupted.as_str(),
-                    now_ms(),
-                    GenerationState::Running.as_str()
-                ],
-            )
-            .map_err(err)?;
-
-        Ok(recovered)
+        tx.execute(
+            "UPDATE generations SET state = ?1, finished_at = ?2 WHERE state = ?3",
+            params![
+                Sql(GenerationState::Interrupted),
+                now_ms(),
+                Sql(GenerationState::Running)
+            ],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(running)
     }
 
     pub fn insert_generation(&self, g: &Generation) -> Result<()> {
@@ -486,10 +409,10 @@ impl Store {
                     g.id,
                     g.root_user_id,
                     g.leaf_node_id,
-                    g.state.as_str(),
+                    Sql(g.state),
                     g.model,
                     g.sandbox_id,
-                    g.sandbox_mode.as_str(),
+                    Sql(g.sandbox_mode),
                     g.started_at,
                     g.finished_at,
                     g.error
@@ -503,35 +426,34 @@ impl Store {
         self.conn
             .execute(
                 "UPDATE generations SET leaf_node_id = ?1, state = ?2, finished_at = ?3, error = ?4 WHERE id = ?5",
-                params![g.leaf_node_id, g.state.as_str(), g.finished_at, g.error, g.id],
+                params![g.leaf_node_id, Sql(g.state), g.finished_at, g.error, g.id],
             )
             .map_err(err)?;
         Ok(())
     }
 
-    pub fn generation(&self, id: &str) -> Result<Option<Generation>> {
+    fn query_generation(&self, sql: &str, id: &str) -> Result<Option<Generation>> {
         self.conn
-            .query_row(
-                &format!("SELECT {GENERATION_COLS} FROM generations WHERE id = ?1"),
-                [id],
-                row_to_generation,
-            )
-            .optional()
+            .prepare_cached(sql)
+            .and_then(|mut stmt| stmt.query_row([id], row_to_generation).optional())
             .map_err(err)
     }
 
+    pub fn generation(&self, id: &str) -> Result<Option<Generation>> {
+        self.query_generation(
+            &format!("SELECT {GENERATION_COLS} FROM generations WHERE id = ?1"),
+            id,
+        )
+    }
+
     pub fn generation_for_user(&self, user_id: &str) -> Result<Option<Generation>> {
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT {GENERATION_COLS} FROM generations WHERE root_user_id = ?1
-                     ORDER BY started_at DESC LIMIT 1"
-                ),
-                [user_id],
-                row_to_generation,
-            )
-            .optional()
-            .map_err(err)
+        self.query_generation(
+            &format!(
+                "SELECT {GENERATION_COLS} FROM generations WHERE root_user_id = ?1
+                 ORDER BY started_at DESC LIMIT 1"
+            ),
+            user_id,
+        )
     }
 
     pub fn fork_kind_for(&self, parent: Option<&NodeId>) -> Result<ForkKind> {
