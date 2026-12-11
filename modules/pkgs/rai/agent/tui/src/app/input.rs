@@ -7,7 +7,7 @@ use super::{App, ModelTarget, Pending, Screen};
 use crate::{
     editor::ViMode,
     graph::GraphSel,
-    keymap::{Action, Context, Out},
+    keymap::{Action, Context, Hint, Out},
 };
 
 const DOUBLE_PRESS: Duration = Duration::from_millis(500);
@@ -26,6 +26,11 @@ impl App {
             Screen::Search => Context::Search,
             Screen::Models(_) | Screen::Endpoints(_) => Context::Picker,
         }
+    }
+
+    /// Legend entries for the current screen; empty where none is shown.
+    pub fn key_hints(&self) -> &[Hint] {
+        self.keymap.hints(self.context())
     }
 
     pub fn on_key(&mut self, ev: KeyEvent) {

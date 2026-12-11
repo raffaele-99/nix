@@ -102,26 +102,6 @@ const BINDINGS: &[(&[Context], &str, Action)] = &[
     (&[Normal], "  ", OpenGraph),
     (&[Normal], "<CR>", Submit),
     (&[Normal], "<A-CR>", FollowUp),
-    (&[Graph], "<Esc>", CloseGraph),
-    (&[Graph], "q", CloseGraph),
-    (&[Graph], "<C-o>", ToggleDetail),
-    (&[Graph], "<Left>", GraphPrev),
-    (&[Graph], "<Right>", GraphNext),
-    (&[Graph], "0", GraphFirst),
-    (&[Graph], "^", GraphFirst),
-    (&[Graph], "$", GraphLast),
-    (&[Graph], "<Down>", GraphChild),
-    (&[Graph], "<Up>", GraphParent),
-    (&[Graph], "gg", GraphTop),
-    (&[Graph], "G", GraphBottom),
-    (&[Graph], "<CR>", GraphEnter),
-    (&[Graph], "<C-n>", GraphGenNext),
-    (&[Graph], "<C-p>", GraphGenPrev),
-    (&[Graph], "/", StartSearch),
-    (&[Graph], "n", SearchNext),
-    (&[Graph], "N", SearchPrev),
-    (&[Search], "<Esc>", CancelSearch),
-    (&[Search], "<CR>", RunSearch),
     (&[Picker], "<Esc>", CancelPicker),
     (&[Picker], "<CR>", Pick),
     (&[Picker], "<Down>", PickerNext),
@@ -129,6 +109,58 @@ const BINDINGS: &[(&[Context], &str, Action)] = &[
     (&[Picker], "<Up>", PickerPrev),
     (&[Picker], "<C-p>", PickerPrev),
 ];
+
+// Graph and search keys also drive the on-screen legend, so each entry lists
+// every key bound to the action along with the label shown for it.
+type Hinted = (&'static [&'static str], Action, &'static str);
+
+const GRAPH_BINDINGS: &[Hinted] = &[
+    (&["<Left>"], GraphPrev, "left"),
+    (&["<Right>"], GraphNext, "right"),
+    (&["<Up>"], GraphParent, "parent"),
+    (&["<Down>"], GraphChild, "child"),
+    (&["<CR>"], GraphEnter, "open"),
+    (&["q", "<Esc>"], CloseGraph, "close"),
+    (&["<C-o>"], ToggleDetail, "detail"),
+    (&["/"], StartSearch, "search"),
+    (&["n"], SearchNext, "next match"),
+    (&["N"], SearchPrev, "prev match"),
+    (&["0", "^"], GraphFirst, "first sibling"),
+    (&["$"], GraphLast, "last sibling"),
+    (&["gg"], GraphTop, "root"),
+    (&["G"], GraphBottom, "leaf"),
+    (&["<C-n>"], GraphGenNext, "next running"),
+    (&["<C-p>"], GraphGenPrev, "prev running"),
+];
+
+const SEARCH_BINDINGS: &[Hinted] = &[
+    (&["<CR>"], RunSearch, "search"),
+    (&["<Esc>"], CancelSearch, "cancel"),
+];
+
+fn key_label(seq: &str) -> String {
+    let Some(token) = seq.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return seq.to_string();
+    };
+    match token {
+        "Left" => "←".to_string(),
+        "Right" => "→".to_string(),
+        "Up" => "↑".to_string(),
+        "Down" => "↓".to_string(),
+        "CR" => "Enter".to_string(),
+        _ => match token.strip_prefix("C-") {
+            Some(key) => format!("Ctrl+{}", key.to_ascii_uppercase()),
+            None => token.to_string(),
+        },
+    }
+}
+
+/// One legend entry: the keys as displayed, and what they do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    pub keys: String,
+    pub label: &'static str,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -218,16 +250,43 @@ pub enum Out {
 pub struct Keymap {
     bindings: Vec<(Vec<Context>, Vec<Key>, Action)>,
     pending: Vec<KeyEvent>,
+    graph_hints: Vec<Hint>,
+    search_hints: Vec<Hint>,
 }
 
 impl Keymap {
     pub fn new() -> Keymap {
-        Keymap {
-            bindings: BINDINGS
+        let mut bindings: Vec<_> = BINDINGS
+            .iter()
+            .map(|(modes, seq, action)| (modes.to_vec(), parse(seq), *action))
+            .collect();
+        let mut register = |context: Context, table: &[Hinted]| -> Vec<Hint> {
+            table
                 .iter()
-                .map(|(modes, seq, action)| (modes.to_vec(), parse(seq), *action))
-                .collect(),
+                .map(|&(seqs, action, label)| {
+                    for seq in seqs {
+                        bindings.push((vec![context], parse(seq), action));
+                    }
+                    let keys = seqs.iter().map(|s| key_label(s)).collect::<Vec<_>>().join("/");
+                    Hint { keys, label }
+                })
+                .collect()
+        };
+        let graph_hints = register(Graph, GRAPH_BINDINGS);
+        let search_hints = register(Search, SEARCH_BINDINGS);
+        Keymap {
+            bindings,
             pending: vec![],
+            graph_hints,
+            search_hints,
+        }
+    }
+
+    pub fn hints(&self, context: Context) -> &[Hint] {
+        match context {
+            Graph => self.graph_hints.as_slice(),
+            Search => self.search_hints.as_slice(),
+            _ => &[],
         }
     }
 
@@ -268,5 +327,46 @@ impl Keymap {
         let mut out: Vec<Out> = events.into_iter().map(Out::Key).collect();
         out.extend(self.feed(context, last));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legend_keys_dispatch_their_actions() {
+        let mut map = Keymap::new();
+        for (context, table) in [(Graph, GRAPH_BINDINGS), (Search, SEARCH_BINDINGS)] {
+            for &(seqs, expected, _) in table {
+                for seq in seqs {
+                    let mut out = vec![];
+                    for key in parse(seq) {
+                        out.extend(map.feed(context, KeyEvent::new(key.code, key.mods)));
+                    }
+                    assert!(
+                        matches!(out.as_slice(), [Out::Action(a)] if *a == expected),
+                        "{seq}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legend_labels_keys_readably() {
+        let map = Keymap::new();
+        let shown = |context| {
+            map.hints(context)
+                .iter()
+                .map(|h| format!("{} {}", h.keys, h.label))
+                .collect::<Vec<_>>()
+        };
+        let graph = shown(Graph);
+        assert!(graph.contains(&"↑ parent".to_string()));
+        assert!(graph.contains(&"q/Esc close".to_string()));
+        assert!(graph.contains(&"0/^ first sibling".to_string()));
+        assert!(graph.contains(&"Ctrl+N next running".to_string()));
+        assert_eq!(shown(Search), ["Enter search", "Esc cancel"]);
     }
 }

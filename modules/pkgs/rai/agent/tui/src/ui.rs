@@ -174,7 +174,7 @@ fn prompt(app: &App, w: usize, lines: &mut Vec<String>) -> (usize, usize) {
     let border = fg(if bash { BASH_MODE } else { THINKING_OFF });
     let (rows, cursor) = app
         .editor
-        .layout(w.saturating_sub(1), Style::default().bg(SELECTED_BG));
+        .layout(w.saturating_sub(1), selected());
     lines.push(String::new());
     rule(lines, w, border);
     let editor_top = lines.len();

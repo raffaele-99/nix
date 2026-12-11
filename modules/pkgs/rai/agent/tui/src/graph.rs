@@ -8,6 +8,7 @@ use ratatui::{
 
 use crate::{
     app::{App, Screen},
+    keymap::Hint,
     text::{char_width, group, plural, truncate, width, wrap_styled},
     theme::*,
 };
@@ -19,6 +20,33 @@ const EDGE_ROWS: usize = 3;
 const MAX_NODES: usize = 2000;
 const MAX_TOOLS: usize = 4;
 const WINDOW: usize = 5;
+const MAX_LEGEND_ROWS: usize = 4;
+const MIN_CANVAS_ROWS: usize = 8;
+const LEGEND_SEP: &str = " · ";
+
+/// Lays out key hints in rows of up to `w` columns, never splitting a key from
+/// its label. Hints that don't fit in `max_rows` are dropped.
+fn legend(hints: &[Hint], w: usize, max_rows: usize) -> Vec<Line<'static>> {
+    let mut rows: Vec<Vec<Span<'static>>> = vec![];
+    let mut used = 0;
+    for hint in hints {
+        let len = width(&hint.keys) + 1 + width(hint.label);
+        if !rows.is_empty() && used + width(LEGEND_SEP) + len <= w {
+            rows.last_mut().unwrap().push(Span::styled(LEGEND_SEP, fg(DIM)));
+            used += width(LEGEND_SEP);
+        } else if rows.len() < max_rows {
+            rows.push(vec![Span::raw(" ")]);
+            used = 1;
+        } else {
+            break;
+        }
+        let row = rows.last_mut().unwrap();
+        row.push(Span::styled(hint.keys.clone(), bold(TEXT)));
+        row.push(Span::styled(format!(" {}", hint.label), fg(DIM)));
+        used += len;
+    }
+    rows.into_iter().map(Line::from).collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GraphSel {
@@ -462,7 +490,10 @@ impl App {
     }
 
     pub fn graph_frame(&self, w: usize, h: usize) -> GraphFrame {
-        let canvas_h = h.saturating_sub(1);
+        // The legend gives way before the canvas does on short terminals.
+        let max_rows = MAX_LEGEND_ROWS.min(h.saturating_sub(1 + MIN_CANVAS_ROWS));
+        let legend = legend(self.key_hints(), w, max_rows);
+        let canvas_h = h.saturating_sub(1 + legend.len());
         let (mut out, layout, off) = self.graph_canvas(&self.graph.sel, w, canvas_h);
         out.truncate(canvas_h);
         out.resize(canvas_h, Line::default());
@@ -474,19 +505,16 @@ impl App {
             (Line::from(Span::styled(text, fg(TEXT))), Some((canvas_h, col)))
         } else {
             let mut spans = vec![Span::styled(format!(" {mode} "), bold(ACCENT))];
-            match &self.graph.msg {
-                Some((msg, error)) => spans.push(Span::styled(
+            if let Some((msg, error)) = &self.graph.msg {
+                spans.push(Span::styled(
                     msg.clone(),
                     fg(if *error { ERROR } else { MUTED }),
-                )),
-                None => spans.push(Span::styled(
-                    "hjkl move · enter open · / search · ctrl+n/p running · ctrl+o detail · q close",
-                    fg(DIM),
-                )),
+                ));
             }
             (Line::from(spans), None)
         };
         out.push(bar);
+        out.extend(legend);
         GraphFrame {
             lines: out,
             cursor,
@@ -791,5 +819,33 @@ fn draw_box(grid: &mut Grid, n: &GNode, style: Style, bold: bool) {
             grid.put(x, y, ' ', Style::default());
         }
         grid.text(left + 2, y, &line.spans, INNER, patch);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hint(keys: &str, label: &'static str) -> Hint {
+        Hint { keys: keys.to_string(), label }
+    }
+
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn legend_wraps_between_hints() {
+        let hints = [hint("↑", "parent"), hint("↓", "child"), hint("q/Esc", "close")];
+        let rows = legend(&hints, 20, 4);
+        let rows: Vec<_> = rows.iter().map(text).collect();
+        assert_eq!(rows, [" ↑ parent · ↓ child", " q/Esc close"]);
+    }
+
+    #[test]
+    fn legend_drops_hints_past_the_row_limit() {
+        let hints = [hint("a", "one"), hint("b", "two"), hint("c", "three")];
+        assert_eq!(legend(&hints, 8, 2).len(), 2);
+        assert!(legend(&hints, 80, 0).is_empty());
     }
 }

@@ -22,11 +22,18 @@ use crate::{
 const CODE_INDENT: &str = "  ";
 const MAX_HR: usize = 80;
 
+// Syntect colours are RGBA with no notion of a terminal palette. Smuggle ANSI
+// indexes through as alpha 1 and anything else as alpha 0, which maps back to
+// the terminal's default foreground.
 fn syn(c: Color) -> SynColor {
     match c {
-        Color::Rgb(r, g, b) => SynColor { r, g, b, a: 0xff },
-        _ => SynColor::WHITE,
+        Color::Indexed(i) => SynColor { r: i, g: 0, b: 0, a: 1 },
+        _ => SynColor { r: 0, g: 0, b: 0, a: 0 },
     }
+}
+
+fn unsyn(c: SynColor) -> Color {
+    if c.a == 1 { Color::Indexed(c.r) } else { TEXT }
 }
 
 fn highlighter() -> &'static (SyntaxSet, Theme) {
@@ -41,7 +48,7 @@ fn highlighter() -> &'static (SyntaxSet, Theme) {
             },
         };
         let theme = Theme {
-            name: Some("moonfly".to_string()),
+            name: Some("terminal".to_string()),
             author: None,
             settings: ThemeSettings {
                 foreground: Some(syn(MD_CODE_BLOCK)),
@@ -98,11 +105,7 @@ fn highlight_with(code: &str, syntax: Option<&SyntaxReference>) -> Vec<Vec<Span<
             ranges
                 .into_iter()
                 .map(|(style, text)| {
-                    let c = style.foreground;
-                    Span::styled(
-                        text.trim_end_matches('\n').to_string(),
-                        Style::default().fg(Color::Rgb(c.r, c.g, c.b)),
-                    )
+                    Span::styled(text.trim_end_matches('\n').to_string(), fg(unsyn(style.foreground)))
                 })
                 .collect(),
         );

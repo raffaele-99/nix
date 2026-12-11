@@ -6,7 +6,7 @@ use std::{
 
 use rai_protocol::{Body, Content, Node, NodeId, NodeStatus, StopReason, TurnPayload, UserBash};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Color, Modifier},
     text::{Line, Span},
 };
 use serde_json::Value;
@@ -237,26 +237,24 @@ pub fn running_tool(node: &Node) -> Option<String> {
         .map(|c| c.id.clone())
 }
 
-fn padded(spans: Vec<Span<'static>>, width: usize, bg: Option<Color>) -> Line<'static> {
-    let used = crate::text::spans_width(&spans);
-    let mut all = vec![Span::raw(" ")];
-    all.extend(spans);
-    if bg.is_some() {
-        all.push(Span::raw(" ".repeat(width.saturating_sub(used + 1))));
-    }
-    let mut line = Line::from(all);
-    if let Some(bg) = bg {
-        line.style = Style::default().bg(bg);
-    }
-    line
+fn padded(spans: Vec<Span<'static>>, rail: Option<Color>) -> Line<'static> {
+    let lead = match rail {
+        Some(color) => Span::styled("│ ", fg(color)),
+        None => Span::raw(" "),
+    };
+    Line::from_iter(std::iter::once(lead).chain(spans))
 }
 
-fn block(lines: Vec<Line<'static>>, width: usize, bg: Option<Color>) -> Vec<Line<'static>> {
-    lines.into_iter().map(|l| padded(l.spans, width, bg)).collect()
+fn block(lines: Vec<Line<'static>>, rail: Option<Color>) -> Vec<Line<'static>> {
+    lines.into_iter().map(|l| padded(l.spans, rail)).collect()
 }
 
-fn blank_bg(width: usize, bg: Color) -> Line<'static> {
-    Line::from(Span::raw(" ".repeat(width))).style(Style::default().bg(bg))
+fn panel(lines: Vec<Line<'static>>, rail: Color) -> Vec<Line<'static>> {
+    let blank = padded(vec![], Some(rail));
+    let mut out = vec![blank.clone()];
+    out.extend(block(lines, Some(rail)));
+    out.push(blank);
+    out
 }
 
 fn reset_marker(width: usize) -> Line<'static> {
@@ -299,10 +297,8 @@ fn render_body(node: &Node, lead: bool, ctx: &Render) -> Vec<Line<'static>> {
             if lead {
                 out.push(Line::default());
             }
-            out.push(blank_bg(view.width, USER_MESSAGE_BG));
-            let md = markdown::render_hard_breaks(u.text.trim(), inner, fg(USER_MESSAGE_TEXT));
-            out.extend(block(md, view.width, Some(USER_MESSAGE_BG)));
-            out.push(blank_bg(view.width, USER_MESSAGE_BG));
+            let md = markdown::render_hard_breaks(u.text.trim(), inner, fg(TEXT));
+            out.extend(panel(md, USER_MESSAGE_RAIL));
             out
         }
         Body::Turn(t) => render_turn(node, t, ctx),
@@ -328,7 +324,7 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
                     out.push(Line::default());
                     need_spacer = false;
                 }
-                out.extend(block(markdown::render(text, inner, fg(TEXT)), view.width, None));
+                out.extend(block(markdown::render(text, inner, fg(TEXT)), None));
             }
             Content::Thinking { .. } => {
                 let mut run = vec![];
@@ -353,9 +349,9 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
                 }
                 let style = fg(THINKING_TEXT).add_modifier(Modifier::ITALIC);
                 if view.thinking {
-                    out.extend(block(markdown::render(&run.join("\n\n"), inner, style), view.width, None));
+                    out.extend(block(markdown::render(&run.join("\n\n"), inner, style), None));
                 } else {
-                    out.push(padded(vec![Span::styled("Thinking...", style)], view.width, None));
+                    out.push(padded(vec![Span::styled("Thinking...", style)], None));
                 }
                 need_spacer = true;
             }
@@ -388,7 +384,7 @@ fn render_turn(node: &Node, t: &TurnPayload, ctx: &Render) -> Vec<Line<'static>>
     let error_line = |out: &mut Vec<Line<'static>>, text: String| {
         out.push(Line::default());
         for row in wrap_styled(&[Span::styled(sanitize(&text), fg(ERROR))], inner) {
-            out.push(padded(row.spans, view.width, None));
+            out.push(padded(row.spans, None));
         }
     };
     if node.stop_reason == Some(StopReason::Length) {
@@ -485,10 +481,10 @@ fn tool_box(
 ) -> Vec<Line<'static>> {
     let (view, started) = (ctx.view, ctx.started);
     let result = t.tool_results.get(id);
-    let bg = match result {
-        None => TOOL_PENDING_BG,
-        Some(r) if r.is_error => TOOL_ERROR_BG,
-        Some(_) => TOOL_SUCCESS_BG,
+    let rail = match result {
+        None => TOOL_PENDING_RAIL,
+        Some(r) if r.is_error => TOOL_ERROR_RAIL,
+        Some(_) => TOOL_SUCCESS_RAIL,
     };
     let inner = view.width.saturating_sub(2).max(1);
     let mut rows: Vec<Line<'static>> =
@@ -532,10 +528,7 @@ fn tool_box(
         }
     }
 
-    let mut out = vec![blank_bg(view.width, bg)];
-    out.extend(block(rows, view.width, Some(bg)));
-    out.push(blank_bg(view.width, bg));
-    out
+    panel(rows, rail)
 }
 
 fn key_hint(key: &str, description: &str) -> Vec<Span<'static>> {
@@ -623,7 +616,7 @@ fn bash_box(node: &Node, bash: &UserBash, view: View) -> Vec<Line<'static>> {
     }
 
     let mut out = vec![border()];
-    out.extend(block(rows, view.width, None));
+    out.extend(block(rows, None));
     out.push(border());
     out
 }
