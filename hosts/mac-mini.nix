@@ -1,5 +1,6 @@
 {
   config,
+  lib,
   pkgs,
   sonic-the-hedgehog,
   ...
@@ -13,6 +14,7 @@
   ];
 
   security.pam.services.sudo_local.enable = true;
+  security.pam.services.sudo_local.touchIdAuth = lib.mkForce false;
 
   home-manager.users.${config.shared.username} = {
     programs = {
