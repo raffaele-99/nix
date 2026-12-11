@@ -7,6 +7,7 @@
     ./glow.nix
     ./rectangle.nix
     ./luca.nix
+    ./rai.nix
   ];
 
   programs.git = {
