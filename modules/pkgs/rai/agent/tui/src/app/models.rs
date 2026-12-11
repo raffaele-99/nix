@@ -151,12 +151,14 @@ impl App {
         if self.selected_sandbox().is_some() {
             return;
         }
+        // Only ever default to the requested mode. Shared sandboxes are announced as they become
+        // ready, so falling back to whichever arrives first could silently put a --ro-cwd client
+        // in rw. Until the requested sandbox appears the footer shows "no sandbox".
         self.settings.sandbox = self
             .server
             .sandboxes
             .iter()
             .find(|s| s.mode == self.settings.default_mode)
-            .or_else(|| self.server.sandboxes.first())
             .map(|s| s.id.clone());
     }
 
