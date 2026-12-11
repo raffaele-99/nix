@@ -189,6 +189,16 @@ impl App {
         }
     }
 
+    pub(crate) fn cmd_subagent_status(&mut self, args: &[&str]) {
+        self.editor.take();
+        match args {
+            [] => self.open_subagent_status(),
+            [arg] if arg.eq_ignore_ascii_case("enabled") => self.set_subagent_status(true),
+            [arg] if arg.eq_ignore_ascii_case("disabled") => self.set_subagent_status(false),
+            _ => self.error("/subagent-status takes at most one argument: enabled or disabled"),
+        }
+    }
+
     pub(crate) fn cmd_goal(&mut self, objective: &str) {
         let objective = match objective.is_empty() {
             true => self.settings.default_goal.clone(),

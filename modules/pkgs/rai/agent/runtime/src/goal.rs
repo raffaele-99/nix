@@ -99,6 +99,12 @@ impl State {
         }
         Ok(())
     }
+
+    fn set_goal_subagents(&mut self, subagents: bool) {
+        if let Some(goal) = self.goal.as_mut() {
+            goal.params.subagents = subagents;
+        }
+    }
 }
 
 pub(crate) enum Next {
@@ -290,6 +296,10 @@ impl Runtime {
             self.publish_goal(&state, None);
         }
         Ok(())
+    }
+
+    pub fn goal_subagents(&self, subagents: bool) {
+        self.state().set_goal_subagents(subagents);
     }
 
     pub fn goal_handover(&self) -> Result<(), String> {
@@ -511,6 +521,7 @@ mod tests {
                     thinking: Thinking::Off,
                     daybreak: None,
                     subagent_model: Default::default(),
+                    subagents: true,
                 },
                 limit: None,
                 last_lap: false,
@@ -534,5 +545,35 @@ mod tests {
         state.goal_locked = false;
         assert_eq!(state.check_goal_completion("owner"), Ok(()));
         assert!(state.check_goal_completion("other").is_err());
+    }
+
+    #[test]
+    fn goal_subagents_updates_active_goal_params() {
+        let mut state = State {
+            goal: Some(Goal {
+                objective: "test".into(),
+                conn: 1,
+                params: LaunchParams {
+                    sandbox: "session".into(),
+                    model: "test".into(),
+                    thinking: Thinking::Off,
+                    daybreak: None,
+                    subagent_model: Default::default(),
+                    subagents: true,
+                },
+                limit: None,
+                last_lap: false,
+                handover: Handover::Idle,
+                lap: 1,
+                failures: 0,
+                generation: Some("owner".into()),
+                leaf: None,
+                retrying: false,
+                cancel: CancellationToken::new(),
+            }),
+            ..State::default()
+        };
+        state.set_goal_subagents(false);
+        assert!(!state.goal.as_ref().unwrap().params.subagents);
     }
 }

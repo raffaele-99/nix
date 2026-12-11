@@ -43,6 +43,11 @@ pub const COMMANDS: &[Command] = &[
         Run::Words(App::cmd_subagent_model),
     ),
     command(
+        "subagent-status",
+        "Enable or disable subagent creation",
+        Run::Words(App::cmd_subagent_status),
+    ),
+    command(
         "clear",
         "Clear the context for the next message, keeping the history visible",
         Run::Plain(App::toggle_clear),

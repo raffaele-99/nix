@@ -48,6 +48,7 @@ pub enum Request {
     },
     GoalLastLap { value: Option<bool> },
     GoalLimit { limit: Option<f64> },
+    GoalSubagents { subagents: bool },
     GoalLock,
     GoalHandover,
     GoalCancel,
@@ -65,6 +66,10 @@ pub enum Request {
     Complete { sandbox: String, prefix: String },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchParams {
     pub sandbox: String,
@@ -73,6 +78,8 @@ pub struct LaunchParams {
     pub daybreak: Option<Daybreak>,
     #[serde(default)]
     pub subagent_model: SubagentModel,
+    #[serde(default = "default_true")]
+    pub subagents: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +224,8 @@ pub struct Hello {
     pub queues: std::collections::HashMap<String, Vec<Queued>>,
     #[serde(default)]
     pub goal: Option<GoalInfo>,
+    #[serde(default = "default_true")]
+    pub subagents: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

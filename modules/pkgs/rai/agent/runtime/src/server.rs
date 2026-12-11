@@ -87,6 +87,7 @@ async fn handle_connection(rt: Runtime, stream: UnixStream, conn: ConnId) {
         pins: rt.pins(),
         queues: rt.queues(),
         goal: rt.goal_info(),
+        subagents: rt.subagents_enabled(),
     }));
 
     let events_task = {
@@ -195,6 +196,10 @@ async fn handle_request(rt: &Runtime, conn: ConnId, request: Request) -> Result<
         ),
         Request::GoalLastLap { value } => rt.goal_last_lap(value).map(|()| Response::Ok),
         Request::GoalLimit { limit } => rt.goal_limit(limit).map(|()| Response::Ok),
+        Request::GoalSubagents { subagents } => {
+            rt.goal_subagents(subagents);
+            Ok(Response::Ok)
+        }
         Request::GoalLock => {
             rt.toggle_goal_lock();
             Ok(Response::Ok)

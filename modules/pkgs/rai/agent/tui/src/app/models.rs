@@ -106,6 +106,41 @@ impl EndpointPicker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubagentOption {
+    pub enabled: bool,
+    pub label: &'static str,
+}
+
+pub const SUBAGENT_OPTIONS: [SubagentOption; 2] = [
+    SubagentOption {
+        enabled: true,
+        label: "Enabled",
+    },
+    SubagentOption {
+        enabled: false,
+        label: "Disabled",
+    },
+];
+
+pub struct SubagentPicker {
+    pub picker: Picker,
+}
+
+impl SubagentPicker {
+    pub fn matches(&self) -> Vec<SubagentOption> {
+        SUBAGENT_OPTIONS
+            .iter()
+            .copied()
+            .filter(|opt| self.picker.matches(opt.label))
+            .collect()
+    }
+
+    fn selected(&self) -> Option<SubagentOption> {
+        self.matches().get(self.picker.sel).copied()
+    }
+}
+
 impl App {
     pub fn selected_sandbox(&self) -> Option<&SandboxInfo> {
         let id = self.settings.sandbox.as_ref()?;
@@ -190,6 +225,7 @@ impl App {
             thinking: self.effective_thinking(),
             daybreak: self.settings.daybreak,
             subagent_model: self.settings.subagent_model.clone(),
+            subagents: self.server.subagents && self.settings.subagents,
         }
     }
 
@@ -332,6 +368,7 @@ impl App {
         match &mut self.screen {
             Screen::Models(p) => Some(&mut p.picker),
             Screen::Endpoints(p) => Some(&mut p.picker),
+            Screen::SubagentStatus(p) => Some(&mut p.picker),
             _ => None,
         }
     }
@@ -340,6 +377,7 @@ impl App {
         let len = match &self.screen {
             Screen::Models(p) => p.matches(&self.server.models).len(),
             Screen::Endpoints(p) => p.matches().len(),
+            Screen::SubagentStatus(p) => p.matches().len(),
             _ => return,
         };
         if let Some(p) = self.picker_mut() {
@@ -351,6 +389,7 @@ impl App {
         match &self.screen {
             Screen::Models(_) => self.pick_model(),
             Screen::Endpoints(_) => self.pick_endpoint(),
+            Screen::SubagentStatus(_) => self.pick_subagent_status(),
             _ => {}
         }
     }
@@ -390,6 +429,50 @@ impl App {
         }
         self.info(format!("Subagent model: {}", choice.label()));
         self.settings.subagent_model = choice;
+    }
+
+    pub(super) fn open_subagent_status(&mut self) {
+        if !self.server.subagents {
+            self.error("Subagents are not available in this workspace");
+            return;
+        }
+        let sel = SUBAGENT_OPTIONS
+            .iter()
+            .position(|opt| opt.enabled == self.settings.subagents)
+            .unwrap_or(0);
+        self.keymap.reset();
+        self.screen = Screen::SubagentStatus(SubagentPicker {
+            picker: Picker {
+                filter: String::new(),
+                sel,
+            },
+        });
+    }
+
+    pub(super) fn set_subagent_status(&mut self, enabled: bool) {
+        if !self.server.subagents {
+            self.error("Subagents are not available in this workspace");
+            return;
+        }
+        self.settings.subagents = enabled;
+        self.info(match enabled {
+            true => "Subagents: enabled",
+            false => "Subagents: disabled",
+        });
+        if self.server.goal.is_some() {
+            self.send(Request::GoalSubagents { subagents: enabled }, Pending::Goal);
+        }
+    }
+
+    fn pick_subagent_status(&mut self) {
+        let Screen::SubagentStatus(p) = &self.screen else {
+            return;
+        };
+        let Some(choice) = p.selected() else {
+            return;
+        };
+        self.close_picker();
+        self.set_subagent_status(choice.enabled);
     }
 
     pub(super) fn request_usage(&mut self, force: bool) {
@@ -535,5 +618,26 @@ impl App {
             None if routable(model) => Some("unpinned".to_string()),
             None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_picker_filters_and_selects() {
+        let mut picker = SubagentPicker {
+            picker: Picker::default(),
+        };
+        assert_eq!(picker.matches().len(), 2);
+        assert_eq!(picker.selected().map(|o| o.enabled), Some(true));
+
+        picker.picker.step(1, 2);
+        assert_eq!(picker.selected().map(|o| o.enabled), Some(false));
+
+        picker.picker.edit(|f| f.push_str("dis"));
+        assert_eq!(picker.matches().len(), 1);
+        assert_eq!(picker.selected().map(|o| o.label), Some("Disabled"));
     }
 }

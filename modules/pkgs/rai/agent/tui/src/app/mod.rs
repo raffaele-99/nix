@@ -18,7 +18,7 @@ use rai_protocol::{
 };
 
 pub use cache::{Cache, CacheKey};
-pub use models::{EndpointPicker, ModelPicker, ModelTarget};
+pub use models::{EndpointPicker, ModelPicker, ModelTarget, SubagentPicker};
 pub use prompt::PathMenu;
 
 use crate::{
@@ -85,6 +85,7 @@ pub enum Screen {
     Search,
     Models(ModelPicker),
     Endpoints(EndpointPicker),
+    SubagentStatus(SubagentPicker),
 }
 
 struct Net {
@@ -100,6 +101,7 @@ pub struct Server {
     pub queues: HashMap<String, Vec<Queued>>,
     pub sandboxes: Vec<SandboxInfo>,
     pub goal: Option<GoalInfo>,
+    pub subagents: bool,
     finished_leaf: HashMap<String, NodeId>,
 }
 
@@ -109,6 +111,7 @@ pub struct Settings {
     pub daybreak: Option<Daybreak>,
     last_daybreak: Daybreak,
     pub subagent_model: SubagentModel,
+    pub subagents: bool,
     pub sandbox: Option<String>,
     default_mode: SandboxMode,
     pub goal_limit: Option<f64>,
@@ -317,6 +320,7 @@ impl App {
                 queues: HashMap::new(),
                 sandboxes: vec![],
                 goal: None,
+                subagents: true,
                 finished_leaf: HashMap::new(),
             },
             settings: Settings {
@@ -325,6 +329,7 @@ impl App {
                 daybreak: startup.daybreak,
                 last_daybreak: startup.daybreak.unwrap_or(Daybreak::Blue),
                 subagent_model: startup.subagent_model,
+                subagents: true,
                 sandbox: None,
                 default_mode: startup.mode,
                 goal_limit: startup.goal_limit,
@@ -497,6 +502,7 @@ impl App {
         self.server.pins = hello.pins;
         self.server.queues = hello.queues;
         self.server.goal = hello.goal;
+        self.server.subagents = hello.subagents;
         self.server.gens = hello
             .generations
             .into_iter()

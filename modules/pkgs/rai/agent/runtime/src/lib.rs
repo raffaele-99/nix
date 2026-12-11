@@ -87,6 +87,7 @@ struct Launch {
     mode: SandboxMode,
     main: ModelLaunch,
     subagent: ModelLaunch,
+    subagents: bool,
 }
 
 struct NewGen {
@@ -217,6 +218,10 @@ impl Runtime {
 
     pub fn workspace(&self) -> &str {
         &self.inner.workspace
+    }
+
+    pub fn subagents_enabled(&self) -> bool {
+        self.inner.agent.tools.task
     }
 
     fn notify_models(&self, previous: &mut Vec<ModelInfo>) {
@@ -447,8 +452,9 @@ impl Runtime {
 
     fn launch(&self, conn: ConnId, params: &LaunchParams) -> Result<Launch, String> {
         let main = self.resolve_model(&params.model, params.thinking, params.daybreak, "")?;
+        let subagents = self.inner.agent.tools.task && params.subagents;
         let subagent = match params.subagent_model.key() {
-            Some(key) if self.inner.agent.tools.task => {
+            Some(key) if subagents => {
                 self.resolve_model(key, params.thinking, params.daybreak, " (subagent model)")?
             }
             _ => main.clone(),
@@ -460,6 +466,7 @@ impl Runtime {
             mode,
             main,
             subagent,
+            subagents,
         })
     }
 
@@ -696,11 +703,8 @@ impl Runtime {
             rt: self,
             generation: Some(&generation.id),
             window: launch.main.model.context_window,
-            spawner: self
-                .inner
-                .agent
-                .tools
-                .task
+            spawner: launch
+                .subagents
                 .then_some(SubagentSpawner { rt: self, launch }),
         };
         let ctx = RunContext {

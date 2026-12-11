@@ -24,7 +24,7 @@ impl App {
             },
             Screen::Graph => Context::Graph,
             Screen::Search => Context::Search,
-            Screen::Models(_) | Screen::Endpoints(_) => Context::Picker,
+            Screen::Models(_) | Screen::Endpoints(_) | Screen::SubagentStatus(_) => Context::Picker,
         }
     }
 
@@ -61,7 +61,7 @@ impl App {
                 self.editor.insert(&text);
             }
             Screen::Search => self.graph.search.push_str(&text.replace('\n', " ")),
-            Screen::Models(_) | Screen::Endpoints(_) => {
+            Screen::Models(_) | Screen::Endpoints(_) | Screen::SubagentStatus(_) => {
                 if let Some(p) = self.picker_mut() {
                     p.edit(|f| f.push_str(&text.replace('\n', " ")));
                 }
@@ -83,7 +83,7 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::Models(_) | Screen::Endpoints(_) => {
+            Screen::Models(_) | Screen::Endpoints(_) | Screen::SubagentStatus(_) => {
                 if let Some(p) = self.picker_mut() {
                     match ev.code {
                         KeyCode::Char(c) => p.edit(|f| f.push(c)),
@@ -122,7 +122,7 @@ impl App {
     }
 
     fn abort(&mut self) {
-        if matches!(self.screen, Screen::Models(_) | Screen::Endpoints(_)) {
+        if self.picker_mut().is_some() {
             self.close_picker();
             return;
         }

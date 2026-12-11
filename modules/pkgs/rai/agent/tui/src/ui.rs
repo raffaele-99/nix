@@ -8,7 +8,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, EndpointPicker, ModelPicker, ModelTarget, Screen},
+    app::{App, EndpointPicker, ModelPicker, ModelTarget, Screen, SubagentPicker},
     complete,
     conversation::View,
     editor::ViMode,
@@ -163,6 +163,7 @@ pub fn document(app: &App, width: usize) -> (Vec<String>, (usize, usize)) {
     let cursor = match &app.screen {
         Screen::Models(p) => model_picker(app, p, width, &mut lines),
         Screen::Endpoints(p) => endpoint_picker(app, p, width, &mut lines),
+        Screen::SubagentStatus(p) => subagent_status_picker(app, p, width, &mut lines),
         _ => prompt(app, width, &mut lines),
     };
     lines.push(ansi(&footer(app, width), width));
@@ -289,6 +290,39 @@ fn model_picker(app: &App, p: &ModelPicker, w: usize, lines: &mut Vec<String>) -
         lines.push(ansi(&Line::from(spans), w));
     }
     counter(lines, w, "   ", p.picker.sel, matches.len(), PICKER_ROWS, fg(DIM));
+    rule(lines, w, border);
+    cursor
+}
+
+fn subagent_status_picker(
+    app: &App,
+    p: &SubagentPicker,
+    w: usize,
+    lines: &mut Vec<String>,
+) -> (usize, usize) {
+    let border = fg(BORDER_ACCENT);
+    lines.push(String::new());
+    rule(lines, w, border);
+    let cursor = filter_row(lines, w, " subagent status: ", &p.picker.filter);
+
+    let matches = p.matches();
+    if matches.is_empty() {
+        push(lines, w, "   No matching options", fg(MUTED));
+    }
+    for (i, opt) in matches.iter().enumerate() {
+        let selected = i == p.picker.sel;
+        let mut spans = vec![
+            Span::styled(arrow(selected), fg(ACCENT)),
+            Span::styled(
+                opt.label,
+                if selected { bold(ACCENT) } else { fg(TEXT) },
+            ),
+        ];
+        if opt.enabled == app.settings.subagents {
+            spans.push(Span::styled(" ✓", fg(SUCCESS)));
+        }
+        lines.push(ansi(&Line::from(spans), w));
+    }
     rule(lines, w, border);
     cursor
 }
@@ -564,11 +598,14 @@ fn footer(app: &App, w: usize) -> Line<'static> {
         .current_model()
         .filter(|m| m.reasoning())
         .map(|_| app.effective_thinking().to_string());
-    let subagent = app
-        .settings
-        .subagent_model
-        .key()
-        .map(|key| format!("sub:{key}"));
+    let subagent = if app.server.subagents && !app.settings.subagents {
+        Some("subagents:off".to_string())
+    } else {
+        app.settings
+            .subagent_model
+            .key()
+            .map(|key| format!("sub:{key}"))
+    };
     let viewing = app.chat.conv.spawned_by().map(|_| "subagent (ctrl+g to return)".to_string());
     let right = [
         viewing,

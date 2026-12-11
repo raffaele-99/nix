@@ -105,7 +105,7 @@ pub async fn run(
         let want_bar = match app.screen {
             View::Prompt => app.editor.mode() == ViMode::Insert,
             View::Graph => false,
-            View::Search | View::Models(_) | View::Endpoints(_) => true,
+            View::Search | View::Models(_) | View::Endpoints(_) | View::SubagentStatus(_) => true,
         };
         if bar != Some(want_bar) {
             let style = if want_bar {

@@ -100,7 +100,7 @@ pub struct Tools {
 }
 
 impl Tools {
-    fn definitions(&self, goal: bool) -> Vec<Tool> {
+    fn definitions(&self, goal: bool, task: bool) -> Vec<Tool> {
         let mut tools = vec![];
         if self.bash {
             tools.push(bash::tool());
@@ -108,7 +108,7 @@ impl Tools {
         if self.web_search.is_some() {
             tools.push(web_search::tool());
         }
-        if self.task {
+        if self.task && task {
             tools.push(task::tool());
         }
         if goal {
@@ -249,7 +249,7 @@ impl Agent {
             let context = json!({
                 "systemPrompt": system_prompt,
                 "messages": build_messages(&path),
-                "tools": self.tools.definitions(host.goal_active()),
+                "tools": self.tools.definitions(host.goal_active(), host.spawner().is_some()),
             });
 
             let mut node = Node {
@@ -483,5 +483,33 @@ impl Agent {
                 ToolEnd::Done,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_tool_requires_both_server_and_spawner() {
+        let tools = Tools {
+            bash: true,
+            web_search: None,
+            task: true,
+        };
+        let has_task = |enabled: bool| {
+            tools
+                .definitions(false, enabled)
+                .iter()
+                .any(|t| t.name == task::NAME)
+        };
+        assert!(has_task(true));
+        assert!(!has_task(false));
+
+        let disabled = Tools {
+            task: false,
+            ..tools
+        };
+        assert!(!disabled.definitions(false, true).iter().any(|t| t.name == task::NAME));
     }
 }

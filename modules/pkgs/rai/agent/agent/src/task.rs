@@ -62,7 +62,10 @@ pub async fn run(
 ) -> ToolOutput {
     let Some(spawner) = spawner else {
         return (
-            ToolResult::new("Subagents are disabled", true),
+            ToolResult::new(
+                "Subagents are currently disabled. Continue working on your own.",
+                true,
+            ),
             ToolEnd::Done,
         );
     };
@@ -83,4 +86,21 @@ pub async fn run(
         fork: args.fork.unwrap_or(false),
     };
     spawner.spawn(task, cancel.child_token()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_subagent_returns_rejection_message() {
+        let cancel = CancellationToken::new();
+        let (result, end) = run(None, "turn", "call", &json!({ "prompt": "hi" }), &cancel).await;
+        assert_eq!(end, ToolEnd::Done);
+        assert!(result.is_error);
+        assert_eq!(
+            result.content,
+            "Subagents are currently disabled. Continue working on your own."
+        );
+    }
 }
