@@ -3,6 +3,7 @@ mod input;
 mod models;
 mod nav;
 mod prompt;
+mod runs;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -76,6 +77,7 @@ enum Pending {
     RefreshPin,
     Subagents,
     Goal,
+    GoalStart,
     Complete { word: Word, snap: Snap },
 }
 
@@ -295,6 +297,7 @@ pub struct App {
     pub graph: GraphView,
     pub usage: UsagePoll,
     subagents: Subagents,
+    runs: runs::Runs,
     pub screen: Screen,
     pub editor: Editor,
     keymap: Keymap,
@@ -366,6 +369,7 @@ impl App {
                 due: Instant::now(),
             },
             subagents: Subagents::default(),
+            runs: runs::Runs::default(),
             screen: Screen::Prompt,
             editor: Editor::default(),
             keymap: Keymap::new(),
@@ -536,6 +540,7 @@ impl App {
     }
 
     fn on_submitted(&mut self, submitted: Submitted) {
+        self.runs.submitted(&submitted.generation.id);
         let Submitted {
             user,
             generation,
@@ -636,8 +641,13 @@ impl App {
             }
             (Pending::Complete { .. }, Err(_)) => {}
             (Pending::Restore, Ok(Response::Dequeued(queued))) => self.restore_queue(queued),
-            (Pending::Goal | Pending::Submit { .. }, Ok(Response::Submitted(submitted))) => {
-                self.on_submitted(submitted)
+            (
+                Pending::Goal | Pending::GoalStart | Pending::Submit { .. },
+                Ok(Response::Submitted(submitted)),
+            ) => self.on_submitted(submitted),
+            (Pending::GoalStart, Err(e)) => {
+                self.runs.goal = false;
+                self.error(e);
             }
             (Pending::Submit { text, reset }, Err(e)) => {
                 if self.editor.is_empty() {
@@ -709,6 +719,7 @@ impl App {
             }
             Event::SandboxReady(info) | Event::SandboxGone(info) => self.sandbox_event(info),
             Event::GoalChanged { goal, notice } => {
+                self.runs.goal &= goal.is_some();
                 self.server.goal = goal;
                 if let Some(notice) = notice {
                     self.info(notice);
@@ -724,6 +735,7 @@ impl App {
     }
 
     fn on_finished(&mut self, g: Generation) {
+        self.note_finished(&g);
         self.server.gens.remove(&g.id);
         self.server.queues.remove(&g.id);
         self.server

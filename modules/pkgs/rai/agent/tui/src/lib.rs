@@ -7,6 +7,7 @@ mod graph;
 mod keymap;
 mod markdown;
 mod shell;
+mod status;
 mod term;
 mod text;
 mod theme;
@@ -38,6 +39,7 @@ const BUSY_TICK: Duration = Duration::from_millis(80);
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
 fn restore() {
+    status::clear();
     let mut out = std::io::stdout();
     if term::ALT.swap(false, std::sync::atomic::Ordering::SeqCst) {
         let _ = out.write_all(term::alt_keys_off().as_bytes());
@@ -70,6 +72,7 @@ pub async fn run(
     startup: Startup,
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
+    status::detect();
     let kitty = supports_keyboard_enhancement().unwrap_or(false);
     term::KITTY.store(kitty, std::sync::atomic::Ordering::SeqCst);
     let _ = std::io::stdout().write_all(term::keys_on().as_bytes());
@@ -92,6 +95,7 @@ pub async fn run(
     let mut events = EventStream::new();
     let mut exit_error: Option<String> = None;
     let mut bar: Option<bool> = None;
+    let mut reported: Option<status::Status> = None;
 
     loop {
         app.tick();
@@ -121,6 +125,12 @@ pub async fn run(
             let mut stdout = std::io::stdout();
             let _ = write!(stdout, "\x1b]52;c;{}\x07", BASE64_STANDARD.encode(text));
             let _ = stdout.flush();
+        }
+
+        let program_status = app.program_status();
+        if reported.as_ref() != Some(&program_status) {
+            status::report(&program_status);
+            reported = Some(program_status);
         }
 
         if app.quit {

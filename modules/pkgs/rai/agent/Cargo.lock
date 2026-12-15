@@ -1274,6 +1274,7 @@ dependencies = [
  "base64",
  "crossterm",
  "futures",
+ "libc",
  "pulldown-cmark",
  "rai-protocol",
  "ratatui",

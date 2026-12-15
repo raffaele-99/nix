@@ -3894,6 +3894,10 @@ rec {
             packageId = "futures";
           }
           {
+            name = "libc";
+            packageId = "libc";
+          }
+          {
             name = "pulldown-cmark";
             packageId = "pulldown-cmark";
             usesDefaultFeatures = false;

@@ -348,7 +348,8 @@ impl App {
             launch: self.launch_params(sandbox),
             limit: self.settings.goal_limit,
         };
-        self.send(request, Pending::Goal);
+        self.runs.goal = true;
+        self.send(request, Pending::GoalStart);
     }
 
     fn require_goal(&mut self) -> bool {
