@@ -62,8 +62,20 @@ fn ensure_image() -> Result<String> {
         .unwrap_or(&image)
         .to_string();
 
+    // Copy contents only: `fs::copy` would carry over the read-only mode of the
+    // /nix/store source, making the staged file impossible to overwrite on the
+    // next rebuild. Remove any stale (possibly read-only) copy first.
     let image_nix = cache.join("image.nix");
-    fs::copy(&nix, &image_nix)
+    match fs::remove_file(&image_nix) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Failed to remove stale {}", image_nix.display()));
+        }
+    }
+    let contents = fs::read(&nix).with_context(|| format!("Failed to read {nix}"))?;
+    fs::write(&image_nix, contents)
         .with_context(|| format!("Failed to stage {}", image_nix.display()))?;
 
     let image_mount = format!(
