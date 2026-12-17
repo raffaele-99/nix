@@ -10,7 +10,7 @@
       set -gx EDITOR nvim
     '';
     shellAliases = {
-      di = "nix run --extra-experimental-features 'nix-command flakes' github:stacksparrow4/nix#nvim";
+      di = "nix run --extra-experimental-features 'nix-command flakes' github:stacksparrow4/nix/c9987932696786127c58ef8361eb94d399ecd8b4#nvim";
     };
   };
 }

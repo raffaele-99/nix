@@ -24,7 +24,8 @@ let
   # imports it. Vendor it and keep the bridge's module tree self-contained.
   piSchema = fetchurl {
     url = "https://registry.npmjs.org/@earendil-works/pi-schema/-/pi-schema-${pi-coding-agent.version}.tgz";
-    hash = "sha256-hh923YROkLalBn3C2Cop/THDLN6PPLAwzYGZ7ZQGt48=";
+    # Must be refreshed whenever nixpkgs bumps pi-coding-agent (URL tracks its version).
+    hash = "sha256-3tdyCiwo5rUe/pt1M/Xt+9/ttkNFm5IsPRT6yMVU+dg=";
   };
 
   piBridge = runCommand "rai-pi-bridge" { nativeBuildInputs = [ gnutar esbuild ]; } ''

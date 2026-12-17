@@ -23,7 +23,8 @@
       url = "git+https://github.com/raffaele-99/workbench";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    stacksparrow.url = "github:stacksparrow4/nix";
+    # Pinned: upstream dropped aarch64-darwin outputs in 335f552 (2026-11-16).
+    stacksparrow.url = "github:stacksparrow4/nix/c9987932696786127c58ef8361eb94d399ecd8b4";
   };
 
   outputs =
